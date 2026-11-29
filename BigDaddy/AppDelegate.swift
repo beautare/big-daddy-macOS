@@ -854,8 +854,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         menu.addItem(continuityItem)
         menu.addItem(.separator())
 
+        // 未绑定时只去掉"需临时验证码"，名字不变：家长中心卸载指引让家长解绑后找的就是「关闭守护程序」。
         menu.addItem(NSMenuItem(
-            title: Localization.string(zh: "关闭守护程序（需临时验证码）", en: "Close Guard Process (Requires Temporary Verification Code)"),
+            title: client.config.bound
+                ? Localization.string(zh: "关闭守护程序（需临时验证码）", en: "Close Guard Process (Requires Temporary Verification Code)")
+                : Localization.string(zh: "关闭守护程序", en: "Close Guard Process"),
             action: #selector(quitWithPassword), keyEquivalent: "q"
         ))
         statusItem?.menu = menu
@@ -3515,6 +3518,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     @objc private func quitWithPassword() {
+        // 未绑定时没有家长账户能签发验证码，verifyExitPassword 也恒返回 true——弹框只会让人
+        // 随便填 6 位数字。家长在家长中心解绑后卸载，走的正是这里。按点击那一刻的绑定状态
+        // 判断，而不是菜单构建时：打开菜单会顺带同步一次绑定状态，菜单标题可能还是旧的。
+        guard client.config.bound else {
+            finishPlannedQuit()
+            return
+        }
         guard let code = promptParentVerificationCode(
             title: Localization.string(zh: "关闭 BigDaddy 守护程序", en: "Close BigDaddy Guard Process"),
             message: Localization.string(
@@ -3528,9 +3538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             let success = await client.verifyExitPassword(code)
             await MainActor.run {
                 if success {
-                    ContinuityModeController.prepareForPlannedExit()
-                    client.sendShutdownSync()
-                    NSApp.terminate(nil)
+                    finishPlannedQuit()
                 } else {
                     let errorAlert = NSAlert()
                     errorAlert.messageText = Localization.string(zh: "认证失败", en: "Authentication Failed")
@@ -3543,6 +3551,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 }
             }
         }
+    }
+
+    /// 允许退出之后的收尾：交还连续性模式的 KeepAlive（否则 launchd 会把我们拉回来），
+    /// 发 SHUTDOWN 并退休墓碑（applicationShouldTerminate 与信号处理器据此认出这是计划内
+    /// 退出，不报 FORCE_KILL），再结束进程。
+    private func finishPlannedQuit() {
+        ContinuityModeController.prepareForPlannedExit()
+        client.sendShutdownSync()
+        NSApp.terminate(nil)
     }
 
     /// 开机自动启动菜单项的响应。
