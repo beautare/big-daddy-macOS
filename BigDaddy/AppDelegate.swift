@@ -1600,27 +1600,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     ? false
                     : await self.client.refreshConfig().changed
                 if self.client.config.bound {
+                    guard !Task.isCancelled else { return }
                     // 绑定成功：立即发送一次心跳，让后端即时感知设备上线
                     await self.client.sendHeartbeat(event: .start)
                     await MainActor.run {
-                        // 绑定即家长接管：强制恢复开机自启，抵消未绑定期间可能的关闭
-                        self.enforceLaunchAtLoginOnBind()
-                        self.scheduleTimers()
-                        self.rebuildMenu()
-                        self.updateStatusItemAppearance()
-                        // 绑定即家长在场：此刻是把浏览器授权一次问清楚的最好时机，
-                        // 错过它就只能等孩子日后被逐个浏览器零散打断（见该方法注释）
-                        self.warmAutomationConsentIfNeeded()
-                        self.postLocalNotice(
-                            title: Localization.string(zh: "绑定成功", en: "Binding successful"),
-                            body: Localization.string(
-                                zh: "本设备已与家长账户建立守护关系。",
-                                en: "This Mac is now linked to the parent account."
-                            )
-                        )
-                        // 绑定成功这一刻家长必然在场（码就是他刚输的），是把"去填邮箱"
-                        // 说清楚的唯一好时机。没有通知渠道的话，这套系统对他来说等于没在工作。
-                        self.showPostBindNextStep()
+                        guard !Task.isCancelled else { return }
+                        self.completeInteractiveBind()
                     }
                     return
                 }
@@ -2649,6 +2634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         Task {
             await client.register()
             await MainActor.run {
+                NSApp.activate(ignoringOtherApps: true)
                 let fingerprint = client.identity.fingerprint
                 guard let initialToken = client.bindToken else {
                     let errorAlert = NSAlert()
@@ -2940,20 +2926,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 return
             }
             
+            // 提前取消可能仍在运行的快轮询，避免 bindWithCode 刚在服务端落库后，
+            // 两条路径在 refreshConfig/sendHeartbeat 窗口期内并发触发两次绑定成功弹窗。
+            bindDetectionTask?.cancel()
+            bindDetectionTask = nil
+
             Task {
                 do {
                     let success = try await client.bindWithCode(code)
                     if success {
-                        _ = await client.refreshConfig()
+                        let refreshResult = await client.refreshConfig()
+                        if !refreshResult.succeeded {
+                            await client.register()
+                        }
                         // 绑定成功：立即发送一次心跳，让后端即时感知设备上线
                         await client.sendHeartbeat(event: .start)
-                        rebuildMenu()
-                        scheduleTimers()
                         await MainActor.run {
-                            let successAlert = NSAlert()
-                            successAlert.messageText = Localization.string(zh: "绑定成功！", en: "Bind Successful!")
-                            successAlert.informativeText = Localization.string(zh: "设备已与家长账户关联", en: "Device is now linked to parent account")
-                            successAlert.runModal()
+                            self.completeInteractiveBind()
                         }
                     } else {
                         await MainActor.run {
@@ -3200,6 +3189,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     /// "使用摘要""只做中转""截图原图"），结果对两边都不好读——家长反馈"太专业看不懂"。
     /// 现在改成"孩子会问的问题 + 大白话回答"，术语全部换成日常说法。
     @objc private func showTransparencyInfo() {
+        presentTransparencyInfo(continuingToBind: false)
+    }
+
+    private func presentTransparencyInfo(continuingToBind: Bool) {
         let alert = NSAlert()
         alert.messageText = Localization.string(
             zh: "这台电脑上装了什么？",
@@ -3280,7 +3273,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             — If you're a parent and this is your own computer: BigDaddy belongs on your child's computer. Installed here, it won't do anything useful.
             """
         )
-        alert.addButton(withTitle: Localization.string(zh: "知道了", en: "Got it"))
+        let primaryTitle = continuingToBind
+            ? Localization.string(zh: "知道了，继续连接", en: "Got it, continue")
+            : Localization.string(zh: "知道了", en: "Got it")
+        alert.addButton(withTitle: primaryTitle)
         alert.addButton(withTitle: Localization.string(zh: "看看它都记了什么", en: "See what it has noted"))
         if alert.runModal() == .alertSecondButtonReturn {
             exportAuditLog()
@@ -3404,21 +3400,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             .appendingPathComponent("Library/Application Support/BigDaddy/disclosure-shown")
         guard !FileManager.default.fileExists(atPath: marker.path) else { return }
 
-        // 第 1 屏只在未绑定时出现。已绑定的机器上首启（重装、换机恢复）不需要再讲一遍
-        // "怎么连上"，直接进孩子那一屏。
+        // LSUIElement 启动时默认不在前台，先激活避免首次欢迎/披露弹窗落在 Finder 或 DMG 窗口后面。
+        NSApp.activate(ignoringOtherApps: true)
+
+        // 先连续走完「家长欢迎 → 孩子知情披露并落盘标记」，再按家长选择进入权限自检与绑定：
+        // 既确保在向系统索取任何隐私权限前先完成知情披露，又避免披露窗与绑定码弹窗乱序或阻塞按钮反馈。
+        var shouldStartBinding = false
         if !client.config.bound {
             announceMenuBarPresence()
-            showParentWelcome()
+            shouldStartBinding = showParentWelcome()
         }
-        showTransparencyInfo()
+        presentTransparencyInfo(continuingToBind: shouldStartBinding)
 
         // 标记等孩子那屏真正弹出并关掉之后才落盘，而不是弹窗前——这是唯一一块有强制
         // 披露含义的内容，落盘早了、家长又恰好在弹窗上强杀进程，这台机器就再也不会被
-        // 提醒。前两屏（家长欢迎）没有这个顾虑：万一强杀导致下次启动重放一遍，顶多是
-        // 家长觉得"这条我看过了"，比孩子永远看不到知情披露这个后果轻得多。
+        // 提醒。
         try? FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? Data().write(to: marker)
         AuditLog.record("DISCLOSURE_SHOWN 已向使用者展示知情披露")
+
+        if shouldStartBinding {
+            showDeviceBindCode()
+        }
     }
 
     /// 首启时先让人知道"它已经在跑了、就在屏幕最上面那一排"。
@@ -3438,10 +3441,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
     /// 首启第 1 屏 —— 给刚装完的家长。
     ///
-    /// 一屏解决三件事：认识那个图标、知道"没绑定就什么都不记录"、知道下一步去哪。
-    /// 主按钮直接接到 showDeviceBindCode()，省掉"点图标 → 连接家长账号 → 显示绑定码"
-    /// 这三跳——那三跳的第一跳恰恰要求家长先认得那个他还不认识的图标。
-    private func showParentWelcome() {
+    /// 用最简短的文字交代三件事：菜单栏图标在哪、未绑定前不记录、点击连接时会引导授予系统权限。
+    /// 返回 true 表示家长点击了「现在就连接」。
+    private func showParentWelcome() -> Bool {
         let alert = NSAlert()
         alert.messageText = Localization.string(
             zh: "BigDaddy 装好了，但还没有开始工作",
@@ -3449,48 +3451,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         )
         alert.informativeText = Localization.string(
             zh: """
-            现在这台电脑什么都不会记录。要等你把它连上你的家长账号之后，守护才真正开始。
+            连接家长账号前，这台电脑不会记录任何内容。所有操作都从屏幕右上角菜单栏的盾牌图标 ⛨ 进入。
 
-            1. 屏幕最上面那一排（时间、电池旁边）多了一个盾牌图标 ⛨
-               以后所有操作都从它进入，孩子也随时能点开看它在做什么。
-
-            2. 点下面的「现在就连接」，这台电脑会显示一串 6 位数字。
-
-            3. 在你自己的手机或电脑上打开 \(parentCenterHost) 登录，把那 6 位数字输进去。
-               家长就在这台电脑前的话，连接界面上还有一个按钮可以直接在本机打开家长中心。
-
-            连上之后记得在家长中心填一个你常看的邮箱 —— 不填的话，每日摘要和截图都没有地方可送。
+            点击「现在就连接」，按提示授予所需的系统权限后获取 6 位绑定码，再到 \(parentCenterHost) 输入即可开始守护。
             """,
             en: """
-            Right now this Mac records nothing at all. Guarding only starts once you link it to your parent account.
+            Nothing is recorded before linking to your parent account. Everything starts from the shield icon ⛨ in the top-right menu bar.
 
-            1. There's a new shield ⛨ in the strip along the very top of the screen (next to the clock and battery).
-               Everything starts from there, and your child can open it any time to see what it's doing.
-
-            2. Press "Connect now" below and this Mac will show a 6-digit number.
-
-            3. On your own phone or computer, open \(parentCenterHost), sign in, and type those 6 digits in.
-               If you're sitting at this Mac, the connect screen also has a button to open the Parent Center right here.
-
-            Once linked, add an email address you actually check — without one, the daily summary and screenshots have nowhere to go.
+            Click "Connect now" to grant the required system permissions and get a 6-digit code, then enter it at \(parentCenterHost) to start guarding.
             """
         )
         applyShieldIcon(to: alert)
         alert.addButton(withTitle: Localization.string(zh: "现在就连接", en: "Connect now"))
         alert.addButton(withTitle: Localization.string(zh: "稍后再说", en: "Later"))
 
-        if alert.runModal() == .alertFirstButtonReturn {
-            showDeviceBindCode()
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// 本机交互式绑定（本机展示绑定码被服务端确认、或本机输入家长绑定码）成功后的统一收尾。
+    private func completeInteractiveBind() {
+        bindDetectionTask?.cancel()
+        bindDetectionTask = nil
+        enforceLaunchAtLoginOnBind()
+        syncTimeSessionState()
+        scheduleTimers()
+        rebuildMenu()
+        updateStatusItemAppearance()
+        postLocalNotice(
+            title: Localization.string(zh: "绑定成功", en: "Binding successful"),
+            body: Localization.string(
+                zh: "本设备已与家长账户建立守护关系。",
+                en: "This Mac is now linked to the parent account."
+            )
+        )
+        let openedDashboard = showPostBindNextStep()
+        // 放在绑定后弹窗关闭之后再触发浏览器自动化预热，避免系统授权框与上面那张模态框叠在一起；
+        // 若家长刚点了「打开家长中心」，稍等默认浏览器启动到位即可顺手把它一并问完。
+        if openedDashboard {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.warmAutomationConsentIfNeeded()
+            }
+        } else {
+            warmAutomationConsentIfNeeded()
         }
     }
 
-    /// 绑定成功后的最后一步引导：把家长送到家长中心去填通知渠道。
-    ///
-    /// 时机是刻意的——家长刚看到"成功"，注意力还在这台电脑上。错过这一刻，他多半就
-    /// 合上盖子走了，然后过几天来问"为什么我什么都没收到"。通知渠道一个都没配的话，
-    /// 这套系统对他来说确实等于没在工作。
-    private func showPostBindNextStep() {
+    private var hasActiveNotificationChannel: Bool {
+        let channels = client.config.notificationChannels
+        let emailActive = !(channels.email ?? "").isEmpty && channels.emailEnabled != false
+        let telegramActive = !(channels.telegramChatId ?? "").isEmpty && channels.telegramEnabled != false
+        return emailActive || telegramActive
+    }
+
+    /// 绑定成功后的最后一步引导：尚未配置任何通知渠道时把家长送到家长中心填邮箱；已配置则简短确认。
+    /// 返回 true 表示打开了浏览器前往家长中心。
+    @discardableResult
+    private func showPostBindNextStep() -> Bool {
+        // 绑定成功多由后台快轮询触发，此时前台常为浏览器；不先激活会让弹窗藏在窗口后面并阻塞后续预热。
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
+        applyShieldIcon(to: alert)
+        if hasActiveNotificationChannel {
+            alert.messageText = Localization.string(zh: "绑定成功", en: "Bind Successful")
+            alert.informativeText = Localization.string(
+                zh: "本设备已与家长账号建立守护关系。",
+                en: "This Mac is now linked to your parent account."
+            )
+            alert.addButton(withTitle: Localization.string(zh: "知道了", en: "Got it"))
+            alert.runModal()
+            return false
+        }
         alert.messageText = Localization.string(zh: "连上了。还剩最后一件事", en: "Linked. One last thing")
         alert.informativeText = Localization.string(
             zh: """
@@ -3504,12 +3534,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             \(parentCenterHost)
             """
         )
-        applyShieldIcon(to: alert)
         alert.addButton(withTitle: Localization.string(zh: "打开家长中心", en: "Open Parent Center"))
         alert.addButton(withTitle: Localization.string(zh: "知道了", en: "Got it"))
         if alert.runModal() == .alertFirstButtonReturn {
             NSWorkspace.shared.open(URL(string: "https://\(parentCenterHost)/dashboard")!)
+            return true
         }
+        return false
     }
 
     @objc private func copyConfigPath() {
@@ -4407,22 +4438,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
 
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
-            // 屏幕录制的系统询问框在**这里**弹，而不是在函数开头。
-            //
-            // 这一行同时满足两个互相拉扯的要求：
-            // - 「安装时一并索取」：不管家长有没有在清单里点过那一行的「去授权」，
-            //   只要他选择继续绑定，这次请求就一定会发出去，屏幕录制不会被漏掉。
-            //   （只在「继续」这条路上发；点「取消」等于中止绑定，不该再弹系统框。）
-            // - 「不要窗口叠加」：CGRequestScreenCaptureAccess() 会弹出系统的模态
-            //   询问框，此刻我们自己的清单弹窗**已经关掉了**，屏幕上只剩系统这一个框。
-            //   放在函数开头会变成两个框同时占屏，放在这里就是干净的先后顺序——
-            //   跟本文件里 promptAccessibilityPermission「先解释、后索取」的节奏一致。
-            requestScreenRecordingAccessIfNeeded()
-            // 家长配置好后点击“继续”，递归刷新自检状态。
-            // 辅助功能已就绪时不再递归——否则用户选择"网址权限以后再说"就会陷入
-            // 同一个弹窗反复出现、点不掉的死循环；"不阻断"靠的是这颗"继续"按钮放行，
-            // 而不是把「取消」也偷偷当成继续。
-            return hasAccessibility ? true : checkAndRequestPermissions()
+            // 只有在即将放行离开清单窗（不再递归重弹下一轮 NSAlert）时才触发屏幕录制系统模态框：
+            // - 既保证「安装/绑定时一并索取」，不管家长有没有点清单里的「去授权」都不会漏掉；
+            // - 又确保不会在 hasAccessibility == false 递归重弹第 2 轮清单窗时与系统框叠加占屏。
+            if hasAccessibility {
+                requestScreenRecordingAccessIfNeeded()
+                return true
+            }
+            return checkAndRequestPermissions()
         }
 
         // 取消就是取消：即便只差可降级的网址权限，用户点「取消」也应中止绑定流程，
