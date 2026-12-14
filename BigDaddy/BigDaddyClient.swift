@@ -209,6 +209,13 @@ enum BackfillCancelState {
         return obj
     }
 
+    /// 已清理完、回执还没送达的那条水位线（没有则为 nil）。
+    static func pendingAckCutoff() -> Int64? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (UserDefaults.standard.object(forKey: pendingAckCutoffKey) as? NSNumber)?.int64Value
+    }
+
     static func savePendingAck(cutoffEpochMillis: Int64, result: PendingQueue.DiscardResult) {
         var payload: [String: Any] = [
             "discardedBeforeEpochMillis": cutoffEpochMillis,
@@ -647,10 +654,11 @@ final class BigDaddyClient: @unchecked Sendable {
             // 已绑定：后端配置是权威策略，完整应用并持久化
             config = remote
             ConfigStore.save(config)
+            // 这里只让慢速补发停下，不动队列：配置响应不带服务端时钟，清理要用心跳响应测出的
+            // 时钟偏差（见 serverClockOffsetMillis）。心跳响应同样带着水位线，下一拍就会处理。
             if let cutoffMs = remote.backfillDiscardBeforeEpochMillis,
                BackfillCancelState.needsHandling(cutoffMs) {
                 recordRequestedDiscard(cutoffMs)
-                Task { await self.processBackfillDiscardIfNeeded(cutoffEpochMillis: cutoffMs) }
             }
         } else {
             // 未绑定只是连接性/绑定状态信号，不是权威策略——不能用它整体覆盖本地
@@ -1202,10 +1210,11 @@ final class BigDaddyClient: @unchecked Sendable {
     }
 
     func startBackfillIfNeeded() async {
+        // 有待处理的跳过请求时不补发，也不在这里清理：同 refreshConfig 那处，交给下一条心跳响应，
+        // 它会先测好时钟偏差再处理。
         if let cutoffMs = config.backfillDiscardBeforeEpochMillis,
            BackfillCancelState.needsHandling(cutoffMs) {
             recordRequestedDiscard(cutoffMs)
-            await processBackfillDiscardIfNeeded(cutoffEpochMillis: cutoffMs)
             return
         }
         guard beginBackfill() else { return }
@@ -1344,6 +1353,13 @@ final class BigDaddyClient: @unchecked Sendable {
             return
         }
 
+        // 上一次点击已经清理完、回执却没送达（断网），家长又点了一次：先把那一批的回执补上。
+        // 否则下面为新水位线保存的回执会覆盖它，那一批跳过了多少条就再也报不上去了。
+        // 服务端按回执自带的水位线确认，旧回执不会把这一次也标成已完成。
+        if let staleCutoff = BackfillCancelState.pendingAckCutoff(), staleCutoff < cutoffEpochMillis {
+            guard await sendBackfillCancelAck(cutoffEpochMillis: staleCutoff) else { return }
+        }
+
         let cutoffDate = localCutoffDate(cutoffEpochMillis)
         if BackfillCancelState.pendingAckPayload(for: cutoffEpochMillis) == nil {
             guard let result = PendingQueue.discardRoutineEntries(onOrBefore: cutoffDate) else {
@@ -1379,22 +1395,28 @@ final class BigDaddyClient: @unchecked Sendable {
             }
         }
 
-        guard var ackBody = BackfillCancelState.pendingAckPayload(for: cutoffEpochMillis) else { return }
+        guard await sendBackfillCancelAck(cutoffEpochMillis: cutoffEpochMillis) else { return }
+        clearRequestedDiscard(upTo: cutoffEpochMillis)
+
+        if PendingQueue.depth > 0 {
+            Task { await self.startBackfillIfNeeded() }
+        }
+    }
+
+    /// 把某条水位线已保存的清理统计回执给服务端；送达返回 true。没有保存的统计时也返回 false。
+    private func sendBackfillCancelAck(cutoffEpochMillis: Int64) async -> Bool {
+        guard var ackBody = BackfillCancelState.pendingAckPayload(for: cutoffEpochMillis) else { return false }
         ackBody["remainingDepth"] = PendingQueue.depth
         do {
             _ = try await request(path: "/bigdaddy/client/backfill/cancelled", method: "POST", body: ackBody, signed: true, timeout: 10)
             BackfillCancelState.markAcked(cutoffEpochMillis)
-            clearRequestedDiscard(upTo: cutoffEpochMillis)
+            return true
         } catch let error as BigDaddyAPIError where error.isAuthFailure {
             markCredentialsInvalid()
-            return
+            return false
         } catch {
             NSLog("BigDaddy: backfill cancel ack failed, will retry: \(error.localizedDescription)")
-            return
-        }
-
-        if PendingQueue.depth > 0 {
-            Task { await self.startBackfillIfNeeded() }
+            return false
         }
     }
 
