@@ -62,11 +62,78 @@ enum PendingQueue {
     /// 内存镜像 cache 同样只在这把锁里读写。
     private static let lock = NSLock()
 
-    /// 一条队列条目：原始 JSON 行，外加**加载时解析一次**的 reportedAt。
+    /// 事件分级：仅在加载或入队时解析一次，供队列摘要预检与"跳过常规补传"按级筛选（零重复 JSON 解析开销）。
+    enum EntryTier: Equatable {
+        /// L1 安全异常：强杀（FORCE_KILL）或携带 previousCrashAt 的异常中断重启
+        case security
+        /// L2 电源与会话生命周期边界：正常开关机、系统休眠唤醒、更新重启、配置更新
+        case power
+        /// L3 常规高频活动流水：普通心跳、应用切换、空闲、锁屏解锁（可被家长跳过补传）
+        case routine
+    }
+
+    /// 跳过常规补传时被保留的关键事件摘要，随取消回执一并上报给家长端首屏展示
+    struct PreservedEventSummary: Equatable {
+        let actionType: String
+        let reportedAt: Date
+        let previousCrashAt: Date?
+        let filterExtensionSurvivedGap: Bool?
+
+        func toPayload() -> [String: Any] {
+            var dict: [String: Any] = [
+                "actionType": actionType,
+                "reportedAt": BigDaddyDateFormatter.iso8601.string(from: reportedAt)
+            ]
+            if let previousCrashAt {
+                dict["previousCrashAt"] = BigDaddyDateFormatter.iso8601.string(from: previousCrashAt)
+            }
+            if let filterExtensionSurvivedGap {
+                dict["filterExtensionSurvivedGap"] = filterExtensionSurvivedGap
+            }
+            return dict
+        }
+    }
+
+    /// 队列预检摘要：随心跳实时捎带，让家长在点"跳过补传"前就能获知积压区间及是否含异常中断记录
+    struct QueueSummary: Equatable {
+        let totalCount: Int
+        let oldestAt: Date?
+        let newestAt: Date?
+        let securityCount: Int
+        let powerCount: Int
+        let routineCount: Int
+
+        func toMetadataPayload() -> [String: Any] {
+            var dict: [String: Any] = [
+                "securityCount": securityCount,
+                "powerCount": powerCount,
+                "routineCount": routineCount
+            ]
+            if let oldestAt {
+                dict["oldestAt"] = BigDaddyDateFormatter.iso8601.string(from: oldestAt)
+            }
+            if let newestAt {
+                dict["newestAt"] = BigDaddyDateFormatter.iso8601.string(from: newestAt)
+            }
+            return dict
+        }
+    }
+
+    /// 按水位线摘除常规活动流水的结果统计
+    struct DiscardResult: Equatable {
+        let droppedCount: Int
+        let keptSecurityCount: Int
+        let keptPowerCount: Int
+        let oldestDroppedAt: Date?
+        let newestDroppedAt: Date?
+        let preservedEvents: [PreservedEventSummary]
+        let remainingDepth: Int
+    }
+
+    /// 一条队列条目：原始 JSON 行，外加**加载时解析一次**的 reportedAt 与事件安全分级。
     ///
-    /// 把 reportedAt 跟着行一起存下来，是为了让按龄裁剪退化成纯 Date 比较。原先每次
-    /// 裁剪都要把每一行重新 JSONSerialization 解析一遍、再 ISO8601 解析一次时间戳，
-    /// 而裁剪在每个入口（depth/peek/remove/enqueue）都要跑一次。
+    /// 把 reportedAt 和分级元数据跟着行一起存下来，是为了让按龄裁剪、预检摘要与取消补传筛选
+    /// 全部退化成纯内存字段比较，不在高频 APP_SWITCH 心跳里重复做 JSONSerialization 解析。
     private struct Entry {
         /// 进程内唯一标识，只活在内存镜像里、不落盘。补发确认时按它摘除，而不是按"队首"位置：
         /// 请求在途期间队首可能被按龄裁剪或被 maxEntries 挤掉，位置早就不是发出去的那一条了。
@@ -74,13 +141,30 @@ enum PendingQueue {
         let line: String
         /// 解析不出来时为 nil ⇒ 这条永不过期。宁可多补一条，不要静默丢。
         let reportedAt: Date?
+        let eventType: String?
+        let previousCrashAt: Date?
+        let filterExtensionSurvivedGap: Bool?
+        let tier: EntryTier
     }
+
+    private static let powerBoundaryEvents: Set<String> = [
+        "START", "SHUTDOWN", "SYSTEM_SHUTDOWN", "SLEEP", "WAKE", "UPDATE_RESTART", "CONFIG_UPDATED"
+    ]
 
     /// 调用方必须已持有 lock。
     private static var nextEntryID: UInt64 = 0
     private static func makeEntry(_ line: String) -> Entry {
         nextEntryID += 1
-        return Entry(id: nextEntryID, line: line, reportedAt: reportedAt(of: line))
+        let parsed = parseMetadata(of: line)
+        return Entry(
+            id: nextEntryID,
+            line: line,
+            reportedAt: parsed.reportedAt,
+            eventType: parsed.eventType,
+            previousCrashAt: parsed.previousCrashAt,
+            filterExtensionSurvivedGap: parsed.survivedGap,
+            tier: parsed.tier
+        )
     }
 
     /// peekOldestEntry 交给补发循环的句柄：确认送达后拿 id 调 remove(id:)。
@@ -119,6 +203,106 @@ enum PendingQueue {
         lock.lock()
         defer { lock.unlock() }
         return currentEntries().count
+    }
+
+    /// 当前待补传队列的预检摘要（纯内存聚合，队列为空时返回 nil）。
+    /// excludingEntryID 用于在途补发包计算"本条若成功发出后队列还剩多少"。
+    static func summary(excludingEntryID: UInt64? = nil) -> QueueSummary? {
+        lock.lock()
+        defer { lock.unlock() }
+        let entries = currentEntries().filter { $0.id != excludingEntryID }
+        guard !entries.isEmpty else { return nil }
+        var oldest: Date?
+        var newest: Date?
+        var security = 0
+        var power = 0
+        var routine = 0
+        for entry in entries {
+            if let at = entry.reportedAt {
+                if oldest == nil || at < oldest! { oldest = at }
+                if newest == nil || at > newest! { newest = at }
+            }
+            switch entry.tier {
+            case .security: security += 1
+            case .power: power += 1
+            case .routine: routine += 1
+            }
+        }
+        return QueueSummary(
+            totalCount: entries.count,
+            oldestAt: oldest,
+            newestAt: newest,
+            securityCount: security,
+            powerCount: power,
+            routineCount: routine
+        )
+    }
+
+    /// 按服务端水位线摘除 cutoff（含）之前的 L3 常规活动流水，严格保留 L1 安全异常与 L2 电源边界记录。
+    /// 若确实有条目被摘除但落盘失败，返回 nil（内存镜像保持不变，留待下次重试，不谎报已清理）。
+    static func discardRoutineEntries(onOrBefore cutoff: Date) -> DiscardResult? {
+        lock.lock()
+        defer { lock.unlock() }
+        let entries = currentEntries()
+        var kept: [Entry] = []
+        kept.reserveCapacity(entries.count)
+
+        var droppedCount = 0
+        var oldestDropped: Date?
+        var newestDropped: Date?
+        var keptSecurityCount = 0
+        var keptPowerCount = 0
+        var preservedEvents: [PreservedEventSummary] = []
+
+        for entry in entries {
+            guard let at = entry.reportedAt, at <= cutoff else {
+                // 无可解析时间戳、或发生于家长点击取消水位线之后的新记录：原样保留
+                kept.append(entry)
+                continue
+            }
+            switch entry.tier {
+            case .routine:
+                droppedCount += 1
+                if oldestDropped == nil || at < oldestDropped! { oldestDropped = at }
+                if newestDropped == nil || at > newestDropped! { newestDropped = at }
+            case .security:
+                keptSecurityCount += 1
+                kept.append(entry)
+                if preservedEvents.count < 20 {
+                    preservedEvents.append(PreservedEventSummary(
+                        actionType: entry.eventType ?? "START",
+                        reportedAt: at,
+                        previousCrashAt: entry.previousCrashAt,
+                        filterExtensionSurvivedGap: entry.filterExtensionSurvivedGap
+                    ))
+                }
+            case .power:
+                keptPowerCount += 1
+                kept.append(entry)
+                if preservedEvents.count < 20 {
+                    preservedEvents.append(PreservedEventSummary(
+                        actionType: entry.eventType ?? "START",
+                        reportedAt: at,
+                        previousCrashAt: nil,
+                        filterExtensionSurvivedGap: nil
+                    ))
+                }
+            }
+        }
+
+        if droppedCount > 0 {
+            guard persist(kept) else { return nil }
+        }
+
+        return DiscardResult(
+            droppedCount: droppedCount,
+            keptSecurityCount: keptSecurityCount,
+            keptPowerCount: keptPowerCount,
+            oldestDroppedAt: oldestDropped,
+            newestDroppedAt: newestDropped,
+            preservedEvents: preservedEvents,
+            remainingDepth: kept.count
+        )
     }
 
     /// 读取**最老的** limit 条但不移除（只读视图，补发循环用 peekOldestEntry）。
@@ -172,15 +356,33 @@ enum PendingQueue {
         return obj
     }
 
-    /// 一行的 reportedAt。只在这条行**进入内存镜像**的那一刻调用一次——要么是
-    /// enqueue 新追加的，要么是 loadFromDisk 首次读盘时的。
-    ///
-    /// 按 body 里的 reportedAt 判龄，而不是文件写入时间：那是事件真正发生的时刻，也正是
-    /// 补发上去之后家长在时间线上看到的时刻；用文件时间无法区分同一个文件里新旧混杂的条目。
-    private static func reportedAt(of line: String) -> Date? {
-        guard let obj = decode(line),
-              let stamp = obj["reportedAt"] as? String else { return nil }
-        return BigDaddyDateFormatter.iso8601.date(from: stamp)
+    /// 解析一行的关键时间与事件分级元数据。只在这条行**进入内存镜像**的那一刻调用一次——
+    /// 要么是 enqueue 新追加的，要么是 loadFromDisk 首次读盘时的。
+    private static func parseMetadata(of line: String) -> (
+        reportedAt: Date?,
+        eventType: String?,
+        previousCrashAt: Date?,
+        survivedGap: Bool?,
+        tier: EntryTier
+    ) {
+        guard let obj = decode(line) else {
+            return (nil, nil, nil, nil, .routine)
+        }
+        let reportedAt = (obj["reportedAt"] as? String).flatMap { BigDaddyDateParser.parse($0) }
+        let eventType = obj["eventType"] as? String
+        let previousCrashAt = (obj["previousCrashAt"] as? String).flatMap { BigDaddyDateParser.parse($0) }
+        let metadata = obj["metadata"] as? [String: Any]
+        let survivedGap = metadata?["filterExtensionSurvivedGap"] as? Bool
+
+        let tier: EntryTier
+        if eventType == "FORCE_KILL" || previousCrashAt != nil {
+            tier = .security
+        } else if let eventType, powerBoundaryEvents.contains(eventType) {
+            tier = .power
+        } else {
+            tier = .routine
+        }
+        return (reportedAt, eventType, previousCrashAt, survivedGap, tier)
     }
 
     /// 调用方必须已持有 lock。返回**已按保留窗口裁剪过**的当前队列，并把裁剪结果留在镜像里。

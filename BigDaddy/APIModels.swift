@@ -76,6 +76,8 @@ struct Command: Codable {
 struct HeartbeatResponse: Codable {
     let syncToken: String?
     let hasPendingCommand: Bool?
+    /// 家长请求跳过该时刻（Epoch 毫秒）及之前常规离线补传的水位线
+    let backfillDiscardBeforeEpochMillis: Int64?
 }
 
 struct ScreenshotUploadResponse: Codable {

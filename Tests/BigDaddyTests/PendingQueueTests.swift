@@ -182,11 +182,100 @@ final class PendingQueueTests: XCTestCase {
         XCTAssertEqual(PendingQueue.depth, 0)
     }
 
-    private func body(event: String, reportedAt: Date = Date()) -> [String: Any] {
-        [
+    func testSummaryClassifiesSecurityPowerAndRoutineTiers() throws {
+        let t1 = Date(timeIntervalSinceNow: -3600)
+        let t2 = Date(timeIntervalSinceNow: -1800)
+        let t3 = Date(timeIntervalSinceNow: -900)
+        let t4 = Date(timeIntervalSinceNow: -300)
+
+        PendingQueue.enqueue(body(event: "HEARTBEAT", reportedAt: t1))
+        PendingQueue.enqueue(body(event: "FORCE_KILL", reportedAt: t2))
+        PendingQueue.enqueue(body(
+            event: "START",
+            reportedAt: t3,
+            previousCrashAt: t2,
+            survivedGap: true
+        ))
+        PendingQueue.enqueue(body(event: "SLEEP", reportedAt: t4))
+
+        let summary = try XCTUnwrap(PendingQueue.summary())
+        XCTAssertEqual(summary.totalCount, 4)
+        XCTAssertEqual(summary.routineCount, 1)
+        XCTAssertEqual(summary.securityCount, 2)
+        XCTAssertEqual(summary.powerCount, 1)
+
+        // excludingEntryID 排掉队首那条在途常规心跳后，常规条数归零，其余保持不变
+        let first = try XCTUnwrap(PendingQueue.peekOldestEntry())
+        let afterFirst = try XCTUnwrap(PendingQueue.summary(excludingEntryID: first.id))
+        XCTAssertEqual(afterFirst.totalCount, 3)
+        XCTAssertEqual(afterFirst.routineCount, 0)
+        XCTAssertEqual(afterFirst.securityCount, 2)
+        XCTAssertEqual(afterFirst.powerCount, 1)
+    }
+
+    func testDiscardRoutineEntriesKeepsSecurityPowerAndNewerEntriesAcrossReload() throws {
+        let base = Date()
+        let t1 = base.addingTimeInterval(-3600)
+        let t2 = base.addingTimeInterval(-3000)
+        let t3 = base.addingTimeInterval(-2400)
+        let t4 = base.addingTimeInterval(-1800)
+        let cutoff = base.addingTimeInterval(-1200)
+        let afterCutoff = base.addingTimeInterval(-600)
+
+        PendingQueue.enqueue(body(event: "HEARTBEAT", reportedAt: t1))
+        PendingQueue.enqueue(body(event: "FORCE_KILL", reportedAt: t2))
+        PendingQueue.enqueue(body(event: "APP_SWITCH", reportedAt: t3))
+        PendingQueue.enqueue(body(event: "SYSTEM_SHUTDOWN", reportedAt: t4))
+        PendingQueue.enqueue(body(event: "HEARTBEAT", reportedAt: afterCutoff))
+
+        let result = try XCTUnwrap(PendingQueue.discardRoutineEntries(onOrBefore: cutoff))
+        XCTAssertEqual(result.droppedCount, 2)
+        XCTAssertEqual(result.keptSecurityCount, 1)
+        XCTAssertEqual(result.keptPowerCount, 1)
+        XCTAssertEqual(result.remainingDepth, 3)
+        XCTAssertEqual(result.preservedEvents.map(\.actionType), ["FORCE_KILL", "SYSTEM_SHUTDOWN"])
+
+        // 重启重新读盘后，被摘除的常规记录不能复活，安全事件、关机边界与水位线之后的新心跳必须完整保留
+        PendingQueue.resetForTesting()
+        XCTAssertEqual(PendingQueue.depth, 3)
+        XCTAssertEqual(
+            eventNames(PendingQueue.peekOldest(limit: 10)),
+            ["FORCE_KILL", "SYSTEM_SHUTDOWN", "HEARTBEAT"]
+        )
+    }
+
+    func testDiscardRoutineEntriesReturnsNilAndLeavesDiskUntouchedWhenPersistFails() throws {
+        let t1 = Date(timeIntervalSinceNow: -1200)
+        let t2 = Date(timeIntervalSinceNow: -600)
+        PendingQueue.enqueue(body(event: "HEARTBEAT", reportedAt: t1))
+        PendingQueue.enqueue(body(event: "FORCE_KILL", reportedAt: t2))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        let result = PendingQueue.discardRoutineEntries(onOrBefore: Date())
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+        XCTAssertNil(result, "磁盘写失败时不能返回成功结果去误触发服务端回执")
+        PendingQueue.resetForTesting()
+        XCTAssertEqual(eventNames(PendingQueue.peekOldest(limit: 10)), ["HEARTBEAT", "FORCE_KILL"])
+    }
+
+    private func body(
+        event: String,
+        reportedAt: Date = Date(),
+        previousCrashAt: Date? = nil,
+        survivedGap: Bool? = nil
+    ) -> [String: Any] {
+        var payload: [String: Any] = [
             "eventType": event,
             "reportedAt": BigDaddyDateFormatter.iso8601.string(from: reportedAt)
         ]
+        if let previousCrashAt {
+            payload["previousCrashAt"] = BigDaddyDateFormatter.iso8601.string(from: previousCrashAt)
+        }
+        if let survivedGap {
+            payload["metadata"] = ["filterExtensionSurvivedGap": survivedGap]
+        }
+        return payload
     }
 
     private func eventNames(_ bodies: [[String: Any]]) -> [String] {

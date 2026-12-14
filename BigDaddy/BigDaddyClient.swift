@@ -146,6 +146,8 @@ struct ClientConfig: Codable, Equatable {
     /// 这份配置对应的同步令牌。心跳每次都带回服务端当前的令牌，与这里的不同就说明
     /// 家长那边改了什么（设置、网站规则、约定、限网、消息），该重拉一次配置了。
     var syncToken: String? = nil
+    /// 家长请求跳过该时刻（Epoch 毫秒）及之前常规离线补传的水位线
+    var backfillDiscardBeforeEpochMillis: Int64? = nil
 
     init() {
     }
@@ -173,6 +175,81 @@ struct ClientConfig: Codable, Equatable {
         boundToEmailMasked = try container.decodeIfPresent(String.self, forKey: .boundToEmailMasked)
         messaging = try container.decodeIfPresent(ClientMessagingSummary.self, forKey: .messaging)
         syncToken = try container.decodeIfPresent(String.self, forKey: .syncToken)
+        backfillDiscardBeforeEpochMillis = try container.decodeIfPresent(Int64.self, forKey: .backfillDiscardBeforeEpochMillis)
+    }
+}
+
+/// 离线补传跳过的本机回执状态持久化：
+/// 1. 记住已成功向服务端回执过的最高水位线，避免重复回执；
+/// 2. 暂存"本地已从磁盘摘除常规记录、但回执请求因网络抖动尚未送达"的统计快照，
+///    防止下次重试时因队列已被清空而丢失 droppedCount 与 preservedEvents 摘要。
+enum BackfillCancelState {
+    private static let lastAckedKey = "BigDaddyLastAckedBackfillDiscardMs"
+    private static let pendingAckCutoffKey = "BigDaddyPendingBackfillAckCutoffMs"
+    private static let pendingAckDataKey = "BigDaddyPendingBackfillAckPayload"
+    private static let stateLock = NSLock()
+
+    static func needsHandling(_ cutoffEpochMillis: Int64?) -> Bool {
+        guard let cutoff = cutoffEpochMillis, cutoff > 0 else { return false }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let lastAcked = (UserDefaults.standard.object(forKey: lastAckedKey) as? NSNumber)?.int64Value ?? 0
+        return cutoff > lastAcked
+    }
+
+    static func pendingAckPayload(for cutoffEpochMillis: Int64) -> [String: Any]? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let savedCutoff = (UserDefaults.standard.object(forKey: pendingAckCutoffKey) as? NSNumber)?.int64Value
+        guard savedCutoff == cutoffEpochMillis,
+              let data = UserDefaults.standard.data(forKey: pendingAckDataKey),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
+    static func savePendingAck(cutoffEpochMillis: Int64, result: PendingQueue.DiscardResult) {
+        var payload: [String: Any] = [
+            "discardedBeforeEpochMillis": cutoffEpochMillis,
+            "droppedCount": result.droppedCount,
+            "keptSecurityCount": result.keptSecurityCount,
+            "keptPowerCount": result.keptPowerCount,
+            "preservedEvents": result.preservedEvents.map { $0.toPayload() }
+        ]
+        if let oldest = result.oldestDroppedAt {
+            payload["oldestDroppedAt"] = BigDaddyDateFormatter.iso8601.string(from: oldest)
+        }
+        if let newest = result.newestDroppedAt {
+            payload["newestDroppedAt"] = BigDaddyDateFormatter.iso8601.string(from: newest)
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        UserDefaults.standard.set(NSNumber(value: cutoffEpochMillis), forKey: pendingAckCutoffKey)
+        UserDefaults.standard.set(data, forKey: pendingAckDataKey)
+    }
+
+    static func markAcked(_ cutoffEpochMillis: Int64) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let current = (UserDefaults.standard.object(forKey: lastAckedKey) as? NSNumber)?.int64Value ?? 0
+        if cutoffEpochMillis > current {
+            UserDefaults.standard.set(NSNumber(value: cutoffEpochMillis), forKey: lastAckedKey)
+        }
+        let savedCutoff = (UserDefaults.standard.object(forKey: pendingAckCutoffKey) as? NSNumber)?.int64Value
+        if savedCutoff == cutoffEpochMillis {
+            UserDefaults.standard.removeObject(forKey: pendingAckCutoffKey)
+            UserDefaults.standard.removeObject(forKey: pendingAckDataKey)
+        }
+    }
+
+    static func clear() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        UserDefaults.standard.removeObject(forKey: lastAckedKey)
+        UserDefaults.standard.removeObject(forKey: pendingAckCutoffKey)
+        UserDefaults.standard.removeObject(forKey: pendingAckDataKey)
     }
 }
 
@@ -570,6 +647,11 @@ final class BigDaddyClient: @unchecked Sendable {
             // 已绑定：后端配置是权威策略，完整应用并持久化
             config = remote
             ConfigStore.save(config)
+            if let cutoffMs = remote.backfillDiscardBeforeEpochMillis,
+               BackfillCancelState.needsHandling(cutoffMs) {
+                recordRequestedDiscard(cutoffMs)
+                Task { await self.processBackfillDiscardIfNeeded(cutoffEpochMillis: cutoffMs) }
+            }
         } else {
             // 未绑定只是连接性/绑定状态信号，不是权威策略——不能用它整体覆盖本地
             // 配置（哪怕是"曾经绑定、现在被解绑"这种状态转换），只更新 bound 相关
@@ -577,6 +659,7 @@ final class BigDaddyClient: @unchecked Sendable {
             // 本地配置重置为默认值，是对规格明确要求的违反。
             config.bound = false
             config.hasPendingCommand = false
+            config.backfillDiscardBeforeEpochMillis = nil
             config.syncToken = remote.syncToken
             ConfigStore.save(config)
         }
@@ -648,7 +731,9 @@ final class BigDaddyClient: @unchecked Sendable {
         config.continuityModeUpdatedAt = nil
         config.boundToEmailMasked = nil
         config.messaging = nil
+        config.backfillDiscardBeforeEpochMillis = nil
         lastFetchedMessagesRevision = nil
+        BackfillCancelState.clear()
         
         // newly added fields
         config.aiEnabled = false
@@ -841,6 +926,8 @@ final class BigDaddyClient: @unchecked Sendable {
         let switchCount = switchCounter.takeAndReset()
         // 同理取走墓碑时间戳：这条心跳是它唯一的携带者（见 takePreviousCrashForReporting）
         let reportedCrashAt = takePreviousCrashForReporting()
+        let queueSummary = PendingQueue.summary()
+        let queueDepth = queueSummary?.totalCount ?? 0
 
         var body: [String: Any] = [
             "appVersion": version,
@@ -891,7 +978,9 @@ final class BigDaddyClient: @unchecked Sendable {
                 // 还有多少条断网期间的记录尚未补传。家长端据此显示"正在补传 N 条"——
                 // 限速补发要花几十分钟，没有这个数字的话家长只会看到时间线在自己眼前
                 // 不断长出新内容，读起来像系统在乱跳。
-                "pendingQueueDepth": PendingQueue.depth,
+                "pendingQueueDepth": queueDepth,
+                "livePendingQueueDepth": queueDepth,
+                "livePendingQueueSummary": queueSummary?.toMetadataPayload() ?? NSNull(),
                 // 自动更新的下载源有没有从官网 CDN 退到直连 GitHub（见 UpdateFeedState）。
                 // 这是一件**只有孩子那台机器知道、而且没有任何人会看到**的事：退化只影响
                 // 后台静默更新，界面上不会有任何提示。不上报的话，一次 CDN 故障的表现就是
@@ -917,18 +1006,25 @@ final class BigDaddyClient: @unchecked Sendable {
         do {
             let data = try await request(path: "/bigdaddy/client/heartbeat", method: "POST", body: body, signed: true, timeout: 10)
             noteServerReachable()
+            var discardCutoffMs: Int64?
             if let response = try? JSONDecoder.bigDaddy.decode(ApiResponse<HeartbeatResponse>.self, from: data) {
                 if let pending = response.data.hasPendingCommand {
                     config.hasPendingCommand = pending
                 }
                 remoteSyncToken = response.data.syncToken
+                discardCutoffMs = response.data.backfillDiscardBeforeEpochMillis
             }
             lastHeartbeatDescription = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
-            // 实时心跳刚刚成功 ⇒ 通往后端的整条链路此刻是通的。这是补发最可靠的触发点：
-            // 强制门户、DNS 黑洞、后端 5xx 这些"网络路径始终 satisfied"的故障恢复时，
-            // NWPathMonitor 不会给出任何信号，只有这里能发现"可以开始补了"。
-            // 补发是独立任务，不阻塞本次心跳返回。
-            if event != .sleep && PendingQueue.depth > 0 {
+            if let cutoffMs = discardCutoffMs, BackfillCancelState.needsHandling(cutoffMs) {
+                recordRequestedDiscard(cutoffMs)
+                if event != .sleep {
+                    Task { await self.processBackfillDiscardIfNeeded(cutoffEpochMillis: cutoffMs) }
+                }
+            } else if event != .sleep && PendingQueue.depth > 0 {
+                // 实时心跳刚刚成功 ⇒ 通往后端的整条链路此刻是通的。这是补发最可靠的触发点：
+                // 强制门户、DNS 黑洞、后端 5xx 这些"网络路径始终 satisfied"的故障恢复时，
+                // NWPathMonitor 不会给出任何信号，只有这里能发现"可以开始补了"。
+                // 补发是独立任务，不阻塞本次心跳返回。
                 Task { await self.startBackfillIfNeeded() }
             }
             return true
@@ -985,6 +1081,9 @@ final class BigDaddyClient: @unchecked Sendable {
 
     private let backfillLock = NSLock()
     private var backfillRunning = false
+    private var cancelHandlingRunning = false
+    /// 服务端下发、等待执行的补传跳过水位线（Epoch 毫秒）。非空时慢速补发循环立即中断让路。
+    private var requestedDiscardEpochMillis: Int64?
     /// 被服务端限流后，不早于这个时刻再发补发请求。实时心跳撞到 429 时也会写这个值，
     /// 让补发一起退避——实时上报的优先级高于补发历史，不能让补发把当下的心跳挤掉。
     private var rateLimitedUntil: Date?
@@ -997,6 +1096,8 @@ final class BigDaddyClient: @unchecked Sendable {
     /// 同一条记录连续被限流这么多次就收手，把机会让给下一个触发点，避免在长时间限流下
     /// 空转（每次循环都要等一个退避窗口，虽不是忙等，但也没有继续下去的意义）。
     private let maxConsecutiveRateLimits = 5
+    /// 跳过常规补传后，无延迟连续上报剩余 L1/L2 关键安全与电源记录的单批上限（远低于 60/min 限流）。
+    private let maxImmediatePreservedFlush = 15
 
     /// 启动限速补发（幂等）：已经在补的时候直接返回，队列空时什么都不做。
     ///
@@ -1011,7 +1112,9 @@ final class BigDaddyClient: @unchecked Sendable {
     private func beginBackfill() -> Bool {
         backfillLock.lock()
         defer { backfillLock.unlock() }
-        if backfillRunning { return false }
+        if backfillRunning || cancelHandlingRunning || requestedDiscardEpochMillis != nil {
+            return false
+        }
         backfillRunning = true
         return true
     }
@@ -1022,7 +1125,65 @@ final class BigDaddyClient: @unchecked Sendable {
         backfillRunning = false
     }
 
+    private func isBackfillRunning() -> Bool {
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        return backfillRunning
+    }
+
+    private func recordRequestedDiscard(_ cutoffMs: Int64) {
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        if let current = requestedDiscardEpochMillis, current >= cutoffMs { return }
+        requestedDiscardEpochMillis = cutoffMs
+    }
+
+    private func clearRequestedDiscard(upTo cutoffMs: Int64) {
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        if let current = requestedDiscardEpochMillis, current <= cutoffMs {
+            requestedDiscardEpochMillis = nil
+        }
+    }
+
+    private func hasPendingDiscardRequest() -> Bool {
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        return requestedDiscardEpochMillis != nil
+    }
+
+    private func beginCancelHandling() -> Bool {
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        if cancelHandlingRunning { return false }
+        cancelHandlingRunning = true
+        return true
+    }
+
+    private func endCancelHandling() {
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        cancelHandlingRunning = false
+    }
+
+    /// 把实时队列深度与预检摘要注入在途补发包，避免历史请求体里冻结的旧 pendingQueueDepth 污染服务端读数。
+    private static func attachLiveQueueMetadata(to body: [String: Any], excludingEntryID: UInt64) -> [String: Any] {
+        var outgoing = body
+        let afterSummary = PendingQueue.summary(excludingEntryID: excludingEntryID)
+        var meta = (outgoing["metadata"] as? [String: Any]) ?? [:]
+        meta["livePendingQueueDepth"] = afterSummary?.totalCount ?? 0
+        meta["livePendingQueueSummary"] = afterSummary?.toMetadataPayload() ?? NSNull()
+        outgoing["metadata"] = meta
+        return outgoing
+    }
+
     func startBackfillIfNeeded() async {
+        if let cutoffMs = config.backfillDiscardBeforeEpochMillis,
+           BackfillCancelState.needsHandling(cutoffMs) {
+            recordRequestedDiscard(cutoffMs)
+            await processBackfillDiscardIfNeeded(cutoffEpochMillis: cutoffMs)
+            return
+        }
         guard beginBackfill() else { return }
         defer { endBackfill() }
 
@@ -1037,20 +1198,31 @@ final class BigDaddyClient: @unchecked Sendable {
         var consecutiveRateLimits = 0
 
         while true {
-            if Task.isCancelled { return }
+            if Task.isCancelled || hasPendingDiscardRequest() { return }
 
             // 退避窗口内先睡够，再取队首——睡醒之后队列可能已经被实时心跳追加了新条目，
             // 但队首（最老的那条）不会变，取的顺序依然是从旧到新。
             if let until = rateLimitedUntil, until > Date() {
                 let seconds = until.timeIntervalSinceNow
-                try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                if await sleepInterruptibly(seconds: max(0, seconds)) { return }
             }
 
+            if hasPendingDiscardRequest() { return }
             guard let peeked = PendingQueue.peekOldestEntry() else { break }
-            let body = peeked.body
+            let outgoingBody = Self.attachLiveQueueMetadata(to: peeked.body, excludingEntryID: peeked.id)
 
             do {
-                _ = try await request(path: "/bigdaddy/client/heartbeat", method: "POST", body: body, signed: true)
+                let data = try await request(path: "/bigdaddy/client/heartbeat", method: "POST", body: outgoingBody, signed: true)
+                var responseDiscardMs: Int64?
+                if let response = try? JSONDecoder.bigDaddy.decode(ApiResponse<HeartbeatResponse>.self, from: data) {
+                    if let pending = response.data.hasPendingCommand, pending {
+                        config.hasPendingCommand = true
+                    }
+                    if let token = response.data.syncToken {
+                        remoteSyncToken = token
+                    }
+                    responseDiscardMs = response.data.backfillDiscardBeforeEpochMillis
+                }
                 guard PendingQueue.remove(id: peeked.id) else {
                     // 已经发送成功，但摘除没能落盘（磁盘满/权限问题）——磁盘上的队首
                     // 其实还是这一条。跟网络失败一视同仁，立刻退出：继续循环只会把
@@ -1062,6 +1234,11 @@ final class BigDaddyClient: @unchecked Sendable {
                 }
                 sent += 1
                 consecutiveRateLimits = 0
+                if let cutoffMs = responseDiscardMs, BackfillCancelState.needsHandling(cutoffMs) {
+                    recordRequestedDiscard(cutoffMs)
+                    Task { await self.processBackfillDiscardIfNeeded(cutoffEpochMillis: cutoffMs) }
+                    return
+                }
             } catch let error as BigDaddyAPIError where error.isRateLimited {
                 consecutiveRateLimits += 1
                 noteRateLimited(retryAfter: error.retryAfterSeconds)
@@ -1094,12 +1271,106 @@ final class BigDaddyClient: @unchecked Sendable {
                 return
             }
 
-            try? await Task.sleep(nanoseconds: UInt64(backfillInterval * 1_000_000_000))
+            if await sleepInterruptibly(seconds: backfillInterval) { return }
         }
 
         if sent > 0 {
             NSLog("BigDaddy: backfill complete, \(sent) heartbeat(s) delivered")
             AuditLog.record("BACKFILL_COMPLETED count=\(sent)")
+        }
+    }
+
+    /// 分段睡眠以便在 250ms 内响应家长下发的跳过补传指令；被中断时返回 true。
+    private func sleepInterruptibly(seconds: TimeInterval) async -> Bool {
+        var remaining = seconds
+        let step: TimeInterval = 0.25
+        while remaining > 0 {
+            if Task.isCancelled || hasPendingDiscardRequest() { return true }
+            let slice = min(step, remaining)
+            try? await Task.sleep(nanoseconds: UInt64(slice * 1_000_000_000))
+            remaining -= slice
+        }
+        return Task.isCancelled || hasPendingDiscardRequest()
+    }
+
+    /// 执行家长下发的跳过常规补传指令：
+    /// 1. 等当前在途单条补发请求收尾；
+    /// 2. 摘除水位线及之前的 L3 常规流水，保留 L1 安全异常与 L2 电源边界记录；
+    /// 3. 无延迟连续上报完保留的关键记录（消除横幅从 N 条闪变到几条再消失的跳变）；
+    /// 4. 向服务端回执统计摘要并写入 BACKFILL_CANCELLED 守护审计行。
+    func processBackfillDiscardIfNeeded(cutoffEpochMillis: Int64) async {
+        guard config.bound, !credentialsInvalid, BackfillCancelState.needsHandling(cutoffEpochMillis) else {
+            clearRequestedDiscard(upTo: cutoffEpochMillis)
+            return
+        }
+        recordRequestedDiscard(cutoffEpochMillis)
+        guard beginCancelHandling() else { return }
+        defer { endCancelHandling() }
+
+        // 若慢速补发循环恰好有一条 HTTP 请求在途，最多等待 3 秒让其落袋，避免与下面的急速排空撞同一条队首
+        var waitTicks = 0
+        while isBackfillRunning() && waitTicks < 30 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waitTicks += 1
+        }
+
+        guard BackfillCancelState.needsHandling(cutoffEpochMillis) else {
+            clearRequestedDiscard(upTo: cutoffEpochMillis)
+            return
+        }
+
+        if BackfillCancelState.pendingAckPayload(for: cutoffEpochMillis) == nil {
+            let cutoffDate = Date(timeIntervalSince1970: Double(cutoffEpochMillis) / 1000.0)
+            guard let result = PendingQueue.discardRoutineEntries(onOrBefore: cutoffDate) else {
+                NSLog("BigDaddy: backfill cancel could not persist queue trim; will retry on next heartbeat")
+                return
+            }
+            BackfillCancelState.savePendingAck(cutoffEpochMillis: cutoffEpochMillis, result: result)
+            if result.droppedCount > 0 {
+                NSLog("BigDaddy: skipped \(result.droppedCount) routine backfilled record(s), kept \(result.keptSecurityCount) security + \(result.keptPowerCount) power boundary record(s)")
+                AuditLog.record("BACKFILL_CANCELLED dropped=\(result.droppedCount) keptSecurity=\(result.keptSecurityCount) keptPower=\(result.keptPowerCount)")
+            }
+        }
+
+        // 无延迟优先发完保留下来的关键安全/开关机记录（通常仅数条）
+        let cutoffDate = Date(timeIntervalSince1970: Double(cutoffEpochMillis) / 1000.0)
+        var flushed = 0
+        while flushed < maxImmediatePreservedFlush, let peeked = PendingQueue.peekOldestEntry() {
+            if let stamp = peeked.body["reportedAt"] as? String,
+               let reportedAt = BigDaddyDateParser.parse(stamp),
+               reportedAt > cutoffDate {
+                // 已排到点击取消水位线之后产生的新记录，交给常规补发通道按限速节奏处理
+                break
+            }
+            let outgoingBody = Self.attachLiveQueueMetadata(to: peeked.body, excludingEntryID: peeked.id)
+            do {
+                _ = try await request(path: "/bigdaddy/client/heartbeat", method: "POST", body: outgoingBody, signed: true, timeout: 10)
+                guard PendingQueue.remove(id: peeked.id) else { break }
+                flushed += 1
+            } catch let error as BigDaddyAPIError where !error.isAuthFailure && !error.isRateLimited && (400..<500).contains(error.statusCode) {
+                guard PendingQueue.remove(id: peeked.id) else { break }
+                continue
+            } catch {
+                break
+            }
+        }
+
+        guard var ackBody = BackfillCancelState.pendingAckPayload(for: cutoffEpochMillis) else { return }
+        ackBody["remainingDepth"] = PendingQueue.depth
+        do {
+            _ = try await request(path: "/bigdaddy/client/backfill/cancelled", method: "POST", body: ackBody, signed: true, timeout: 10)
+            BackfillCancelState.markAcked(cutoffEpochMillis)
+            clearRequestedDiscard(upTo: cutoffEpochMillis)
+        } catch let error as BigDaddyAPIError where error.isAuthFailure {
+            markCredentialsInvalid()
+            return
+        } catch {
+            NSLog("BigDaddy: backfill cancel ack failed, will retry: \(error.localizedDescription)")
+            return
+        }
+
+        if PendingQueue.depth > 0 {
+            Task { await self.startBackfillIfNeeded() }
         }
     }
 
