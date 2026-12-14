@@ -78,6 +78,8 @@ struct HeartbeatResponse: Codable {
     let hasPendingCommand: Bool?
     /// 家长请求跳过该时刻（Epoch 毫秒）及之前常规离线补传的水位线
     let backfillDiscardBeforeEpochMillis: Int64?
+    /// 服务端当前时刻（Epoch 毫秒），用来把水位线换算到本机时钟
+    let serverEpochMillis: Int64?
 }
 
 struct ScreenshotUploadResponse: Codable {

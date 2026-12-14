@@ -66,7 +66,7 @@ enum PendingQueue {
     enum EntryTier: Equatable {
         /// L1 安全异常：强杀（FORCE_KILL）或携带 previousCrashAt 的异常中断重启
         case security
-        /// L2 电源与会话生命周期边界：正常开关机、系统休眠唤醒、更新重启、配置更新
+        /// L2 电源与会话生命周期边界（正常开关机、系统休眠唤醒、更新重启、配置更新），以及其余不在常规清单里的记录
         case power
         /// L3 常规高频活动流水：普通心跳、应用切换、空闲、锁屏解锁（可被家长跳过补传）
         case routine
@@ -147,8 +147,10 @@ enum PendingQueue {
         let tier: EntryTier
     }
 
-    private static let powerBoundaryEvents: Set<String> = [
-        "START", "SHUTDOWN", "SYSTEM_SHUTDOWN", "SLEEP", "WAKE", "UPDATE_RESTART", "CONFIG_UPDATED"
+    /// 可被家长跳过的常规流水，必须与服务端 BigDaddyService#shouldDiscardRoutineBackfill 的清单一字不差：
+    /// 只列"可以丢"的类型，不在清单里的一律保留——日后新增事件类型时默认不会被误丢。
+    private static let routineEvents: Set<String> = [
+        "HEARTBEAT", "APP_SWITCH", "IDLE", "RESUME", "SCREEN_LOCK", "SCREEN_UNLOCK"
     ]
 
     /// 调用方必须已持有 lock。
@@ -377,10 +379,10 @@ enum PendingQueue {
         let tier: EntryTier
         if eventType == "FORCE_KILL" || previousCrashAt != nil {
             tier = .security
-        } else if let eventType, powerBoundaryEvents.contains(eventType) {
-            tier = .power
-        } else {
+        } else if let eventType, routineEvents.contains(eventType) {
             tier = .routine
+        } else {
+            tier = .power
         }
         return (reportedAt, eventType, previousCrashAt, survivedGap, tier)
     }

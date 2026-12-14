@@ -259,6 +259,20 @@ final class PendingQueueTests: XCTestCase {
         XCTAssertEqual(eventNames(PendingQueue.peekOldest(limit: 10)), ["HEARTBEAT", "FORCE_KILL"])
     }
 
+    func testOnlyServerRoutineWhitelistIsDiscardedOtherEventTypesAreKept() throws {
+        let base = Date()
+        let cutoff = base.addingTimeInterval(-60)
+        let routine = ["HEARTBEAT", "APP_SWITCH", "IDLE", "RESUME", "SCREEN_LOCK", "SCREEN_UNLOCK"]
+        let kept = ["COMMAND_ACK", "CONFIG_UPDATED", "SOME_FUTURE_EVENT"]
+        for (index, event) in (routine + kept).enumerated() {
+            PendingQueue.enqueue(body(event: event, reportedAt: base.addingTimeInterval(-3600 + Double(index))))
+        }
+
+        let result = try XCTUnwrap(PendingQueue.discardRoutineEntries(onOrBefore: cutoff))
+        XCTAssertEqual(result.droppedCount, routine.count)
+        XCTAssertEqual(eventNames(PendingQueue.peekOldest(limit: 20)), kept)
+    }
+
     private func body(
         event: String,
         reportedAt: Date = Date(),

@@ -1012,6 +1012,7 @@ final class BigDaddyClient: @unchecked Sendable {
                     config.hasPendingCommand = pending
                 }
                 remoteSyncToken = response.data.syncToken
+                noteServerClock(response.data.serverEpochMillis)
                 discardCutoffMs = response.data.backfillDiscardBeforeEpochMillis
             }
             lastHeartbeatDescription = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
@@ -1084,6 +1085,10 @@ final class BigDaddyClient: @unchecked Sendable {
     private var cancelHandlingRunning = false
     /// 服务端下发、等待执行的补传跳过水位线（Epoch 毫秒）。非空时慢速补发循环立即中断让路。
     private var requestedDiscardEpochMillis: Int64?
+    /// 服务端时钟减本机时钟（毫秒），由最近一次成功心跳的 serverEpochMillis 测得。
+    /// 水位线是服务端时刻，队列里的 reportedAt 是本机时刻：本机时钟慢 X 分钟时，不换算的话
+    /// 家长点击之后 X 分钟内产生的常规记录也会被当成"点击前"删掉。
+    private var serverClockOffsetMillis: Int64 = 0
     /// 被服务端限流后，不早于这个时刻再发补发请求。实时心跳撞到 429 时也会写这个值，
     /// 让补发一起退避——实时上报的优先级高于补发历史，不能让补发把当下的心跳挤掉。
     private var rateLimitedUntil: Date?
@@ -1138,6 +1143,22 @@ final class BigDaddyClient: @unchecked Sendable {
         requestedDiscardEpochMillis = cutoffMs
     }
 
+    private func noteServerClock(_ serverEpochMillis: Int64?) {
+        guard let serverEpochMillis else { return }
+        let localMillis = Int64(Date().timeIntervalSince1970 * 1000)
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        serverClockOffsetMillis = serverEpochMillis - localMillis
+    }
+
+    /// 把服务端水位线换算成本机时钟下的时刻，再与队列里的 reportedAt 比较。
+    private func localCutoffDate(_ cutoffEpochMillis: Int64) -> Date {
+        backfillLock.lock()
+        let offset = serverClockOffsetMillis
+        backfillLock.unlock()
+        return Date(timeIntervalSince1970: Double(cutoffEpochMillis - offset) / 1000.0)
+    }
+
     private func clearRequestedDiscard(upTo cutoffMs: Int64) {
         backfillLock.lock()
         defer { backfillLock.unlock() }
@@ -1173,6 +1194,9 @@ final class BigDaddyClient: @unchecked Sendable {
         var meta = (outgoing["metadata"] as? [String: Any]) ?? [:]
         meta["livePendingQueueDepth"] = afterSummary?.totalCount ?? 0
         meta["livePendingQueueSummary"] = afterSummary?.toMetadataPayload() ?? NSNull()
+        // 告诉服务端这是补发的历史记录而不是实时上报：服务端只对补发包套用跳过水位线，
+        // 实时心跳无论本机时钟偏多少都不会被误丢。
+        meta["backfilled"] = true
         outgoing["metadata"] = meta
         return outgoing
     }
@@ -1221,6 +1245,7 @@ final class BigDaddyClient: @unchecked Sendable {
                     if let token = response.data.syncToken {
                         remoteSyncToken = token
                     }
+                    noteServerClock(response.data.serverEpochMillis)
                     responseDiscardMs = response.data.backfillDiscardBeforeEpochMillis
                 }
                 guard PendingQueue.remove(id: peeked.id) else {
@@ -1307,11 +1332,11 @@ final class BigDaddyClient: @unchecked Sendable {
         guard beginCancelHandling() else { return }
         defer { endCancelHandling() }
 
-        // 若慢速补发循环恰好有一条 HTTP 请求在途，最多等待 3 秒让其落袋，避免与下面的急速排空撞同一条队首
-        var waitTicks = 0
-        while isBackfillRunning() && waitTicks < 30 {
+        // 慢速补发循环看到 requestedDiscardEpochMillis 后，会在手上这条请求结束（成功、失败或超时）时退出。
+        // 必须等它真正退出再动队列：在途那条若是保留记录，下面的急速排空会把同一条再发一次，
+        // 服务端按心跳 id 去重拦不住，重复的 FORCE_KILL 会生成两条告警、发两封邮件。
+        while isBackfillRunning() {
             try? await Task.sleep(nanoseconds: 100_000_000)
-            waitTicks += 1
         }
 
         guard BackfillCancelState.needsHandling(cutoffEpochMillis) else {
@@ -1319,8 +1344,8 @@ final class BigDaddyClient: @unchecked Sendable {
             return
         }
 
+        let cutoffDate = localCutoffDate(cutoffEpochMillis)
         if BackfillCancelState.pendingAckPayload(for: cutoffEpochMillis) == nil {
-            let cutoffDate = Date(timeIntervalSince1970: Double(cutoffEpochMillis) / 1000.0)
             guard let result = PendingQueue.discardRoutineEntries(onOrBefore: cutoffDate) else {
                 NSLog("BigDaddy: backfill cancel could not persist queue trim; will retry on next heartbeat")
                 return
@@ -1333,7 +1358,6 @@ final class BigDaddyClient: @unchecked Sendable {
         }
 
         // 无延迟优先发完保留下来的关键安全/开关机记录（通常仅数条）
-        let cutoffDate = Date(timeIntervalSince1970: Double(cutoffEpochMillis) / 1000.0)
         var flushed = 0
         while flushed < maxImmediatePreservedFlush, let peeked = PendingQueue.peekOldestEntry() {
             if let stamp = peeked.body["reportedAt"] as? String,
