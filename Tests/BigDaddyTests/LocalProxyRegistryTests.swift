@@ -47,6 +47,8 @@ final class LocalProxyRegistryTests: XCTestCase {
         var registry = LocalProxyRegistry()
         for port in 0..<(LocalProxyRegistry.maxPending * 3) {
             _ = registry.noteAccepted(by: devServer, proxyPort: 3000, clientPort: UInt16(40000 + port), at: now)
+            _ = registry.noteProxyRequest(proxyPort: 8080, clientPort: UInt16(port), at: now)
+            XCTAssertLessThanOrEqual(registry.pendingCount, LocalProxyRegistry.maxPending)
         }
         // 过期的配对记录被清掉之后，新到的一对照样能认出来
         let later = now.addingTimeInterval(LocalProxyRegistry.pairingWindow + 1)

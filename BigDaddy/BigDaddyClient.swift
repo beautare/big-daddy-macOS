@@ -2317,11 +2317,23 @@ final class BigDaddyClient: @unchecked Sendable {
     /// 邮件，没人注意到。服务端有幂等键（bigdaddy:aireview:idem:）兜底，但不该靠兜底来
     /// 掩盖一个错的超时值。
     private static let uploadSession: URLSession = {
-        let configuration = URLSessionConfiguration.default
+        let configuration = directConfiguration()
         configuration.timeoutIntervalForRequest = 100
         configuration.timeoutIntervalForResource = 120
         return URLSession(configuration: configuration)
     }()
+
+    private static let apiSession = URLSession(configuration: directConfiguration())
+
+    /// 连后端一律直连，不走系统代理（空字典表示不用代理，nil 才是跟随系统设置）。孩子开着翻墙
+    /// 软件的系统代理时，请求会先连到 127.0.0.1 上的代理，而过滤扩展在那一段认不出发起程序：
+    /// 白名单模式下 BigDaddy 自己的请求会被当成普通网站拦掉，孩子也能在代理规则里把后端域名
+    /// 屏蔽掉，让家长收不到上报。
+    private static func directConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.default
+        configuration.connectionProxyDictionary = [:]
+        return configuration
+    }
 
     /// 把 N 张截图拼成一个 multipart body：每张一个**同名** `file` 部分，后端按
     /// `@RequestParam("file") MultipartFile[]` 收成数组，顺序即屏幕编号（幸存的主屏在前）。
@@ -3028,7 +3040,7 @@ final class BigDaddyClient: @unchecked Sendable {
             request.setValue(nonce, forHTTPHeaderField: "X-Device-Nonce")
             request.setValue(signature, forHTTPHeaderField: "X-Device-Signature")
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.apiSession.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let envelope = try? JSONDecoder.bigDaddy.decode(ApiEnvelope.self, from: data)
             let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }

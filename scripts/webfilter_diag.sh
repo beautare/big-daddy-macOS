@@ -24,7 +24,7 @@ SYSTEM_EXTENSIONS_DIR="/Library/SystemExtensions"
 INSTALLED_APP="${INSTALLED_APP:-/Applications/BigDaddy.app}"
 AUDIT_LOG="${HOME}/Library/Application Support/BigDaddy/guardian-audit.log"
 
-# 本轮诊断日志的标记串。改 FilterDataProvider 里那行 NSLog 的话，这里要跟着改——
+# 本轮诊断日志的标记串。改 FilterDataProvider 里那行 applied policy 诊断日志的话，这里要跟着改——
 # 它是"已激活的二进制到底含不含这轮代码"唯一的判据。
 #
 # 教训：这里曾经写着 "applied policy source="，而回滚推送通道时那行日志的字段变了，

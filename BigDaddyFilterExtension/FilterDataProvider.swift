@@ -71,6 +71,10 @@ final class FilterDataProvider: NEFilterDataProvider {
         /// 连向本机回环地址。这类连接只有发给本机代理的那部分要管，主机名只认从代理请求里
         /// 读出的目的地，见 resolveLoopback。
         let viaLoopback: Bool
+        /// 代理请求里只写了 IP（本地解析域名的 SOCKS5、SOCKS4、CONNECT IP）：要访问的网址在之后
+        /// 隧道里的握手包里，见 resolveTunnel。tunnelStart 是隧道数据在这条流里的起点。
+        var proxiedAddress: String?
+        var tunnelStart = 0
 
         init(flow: NEFilterSocketFlow, hostname: String?, awaitingHostname: Bool, sequence: UInt64,
              identity: AppIdentity?, bypassesDefault: Bool, viaLoopback: Bool) {
@@ -250,8 +254,9 @@ final class FilterDataProvider: NEFilterDataProvider {
         let identity = identityResolver.identity(of: socketFlow.sourceAppAuditToken)
 
         // 连向本机的连接：本机程序之间的通信一律放行，只管发给本机代理的那部分，而那要等
-        // 读到请求才知道（resolveLoopback）。软件规则也放到那时再判——被禁止联网的软件走
-        // 系统代理，同样在那里拦下。代理那一侧 accept 出来的入站流只用来认出谁是代理，当场放行。
+        // 读到请求才知道（resolveLoopback）。软件规则也放到那时再判，前提是认得出发起程序
+        // （见 loopbackClientIdentity）；认不出时只剩网站规则，被禁止联网的软件走系统代理就管不住。
+        // 代理那一侧 accept 出来的入站流只用来认出谁是代理，当场放行。
         if let remote = remoteAddress(of: socketFlow), Self.isLoopback(remote.host) {
             if socketFlow.direction == .inbound {
                 if let identity, let proxyPort = localPort(of: socketFlow) {
@@ -262,7 +267,8 @@ final class FilterDataProvider: NEFilterDataProvider {
                 }
                 return .allow()
             }
-            remember(socketFlow, hostname: nil, awaitingHostname: true, identity: identity,
+            remember(socketFlow, hostname: nil, awaitingHostname: true,
+                     identity: identity ?? loopbackClientIdentity(of: socketFlow),
                      bypassesDefault: false, viaLoopback: true)
             return inspectHandshakeVerdict()
         }
@@ -315,10 +321,23 @@ final class FilterDataProvider: NEFilterDataProvider {
             return passThroughVerdict()
         }
         if tracked.viaLoopback {
+            if let address = tracked.proxiedAddress {
+                // 白名单扣住没放的数据，下一次会从同一个起点连同新数据一起再送来
+                if offset == tracked.tunnelStart {
+                    tracked.handshake = readBytes
+                } else {
+                    tracked.handshake.append(readBytes)
+                }
+                let handshake = tracked.handshake
+                policyLock.unlock()
+                return resolveTunnel(socketFlow, key: key, address: address, handshake: handshake,
+                                     passing: readBytes.count, policy: policy)
+            }
             tracked.handshake.append(readBytes)
             let request = tracked.handshake
             policyLock.unlock()
-            return resolveLoopback(socketFlow, key: key, request: request, passing: readBytes.count, policy: policy)
+            return resolveLoopback(socketFlow, key: key, request: request, offset: offset,
+                                   passing: readBytes.count, policy: policy)
         }
         // "随时可以联网"的软件不受"名单之外都打不开"约束，也就不必扣住握手等主机名；
         // 读主机名只是为了执行「任何时候都不行」的网站。
@@ -399,7 +418,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         let unresolved = policy.requiresKnownHostname
             && tracked?.awaitingHostname == true
             && tracked?.bypassesDefault == false
-            && tracked?.viaLoopback == false
+            && (tracked?.viaLoopback == false || tracked?.proxiedAddress != nil)
         policyLock.unlock()
         return unresolved ? .drop() : .allow()
     }
@@ -487,7 +506,8 @@ final class FilterDataProvider: NEFilterDataProvider {
         //   · udp>0 而 quic=0 ⇒ isLikelyQUIC 瞎了，HTTP/3 正在完全绕过黑名单。
         //     这正是"bilibili 秒拦、youtube 怎么都拦不住"那次故障的确诊信号。
         //   · 开着翻墙软件的系统代理却 proxied=0 ⇒ 回环规则失效，经代理的网站全都绕过规则；
-        //     proxies 为空 ⇒ 没认出代理，它连代理服务器的连接被当成普通软件判。
+        //     proxies 是截至这次重载认出的代理（认出代理不触发重载，之后认出的看
+        //     "local proxy detected" 那行），不在里面的代理连代理服务器的连接被当成普通软件判。
         logger.notice("""
             BigDaddyWebFilter: applied policy revision=\(nextPolicy.revision, privacy: .public) \
             enforcing=\(nextPolicy.enabled, privacy: .public) rules=\(nextPolicy.blockedDomains.count, privacy: .public) \
@@ -573,7 +593,8 @@ final class FilterDataProvider: NEFilterDataProvider {
 
     /// 连向本机的连接。系统代理模式下浏览器的连接全在这里：目的地写在发给代理的第一段请求里
     /// （ProxyRequestTarget），认出来就和直连一样按网站规则判，之后保持挂载，策略变化时照样
-    /// 能掐断；认定不是代理请求的（本机程序之间的通信）立即终局放行、不再跟踪。
+    /// 能掐断；目的地只写了 IP 的，交给 resolveTunnel 从隧道里读网址；认定不是代理请求的
+    /// （本机程序之间的通信）立即终局放行、不再跟踪。
     ///
     /// 数据一律边读边放：代理收全请求之前不会替它连出去，所以放出去的半截请求泄露不了什么；
     /// 而 SOCKS5 的问候不放出去，客户端就永远等不到发请求的那一步。
@@ -584,6 +605,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         _ flow: NEFilterSocketFlow,
         key: ObjectIdentifier,
         request: Data,
+        offset: Int,
         passing count: Int,
         policy: WebFilterPolicySnapshot
     ) -> NEFilterDataVerdict {
@@ -608,15 +630,51 @@ final class FilterDataProvider: NEFilterDataProvider {
             }
             policyLock.unlock()
             detected.map { localProxyDetected($0, port: proxyPort) }
+            let appBlocked = policy.appVerdict(for: identity) == .block
             // 经代理上网的软件直连的只有本机，联网软件清单要按它发出的代理请求来记
-            recordAppActivity(identity, blocked: policy.appVerdict(for: identity) == .block)
-            let verdict = resolve(flow, key: key, hostname: host, policy: policy)
+            recordAppActivity(identity, blocked: appBlocked)
             logger.info("""
                 BigDaddyWebFilter: proxied \(kind.rawValue, privacy: .public) port=\(proxyPort, privacy: .public) \
                 app=\(identity?.signingIdentifier ?? "?", privacy: .public) target=\(host, privacy: .public)
                 """)
-            return verdict
+            guard !appBlocked, ProxyRequestTarget.needsTunnelHostname(host: host, kind: kind) else {
+                return resolve(flow, key: key, hostname: host, policy: policy)
+            }
+            // 只写了 IP：网址在之后隧道里的握手包里，先放过请求本身
+            policyLock.lock()
+            trackedFlows[key]?.proxiedAddress = host
+            trackedFlows[key]?.tunnelStart = offset + count
+            trackedFlows[key]?.handshake = Data()
+            policyLock.unlock()
+            return NEFilterDataVerdict(passBytes: count, peekBytes: Self.handshakePeekBytes)
         }
+    }
+
+    /// 代理请求里只写了 IP 的连接（本地解析域名的 SOCKS5、SOCKS4、CONNECT IP）。光凭 IP 判，
+    /// 黑名单会放过被禁的网站、白名单会误拦名单里的网站，所以和直连一样从隧道里的握手包读出
+    /// SNI / Host 再判：白名单扣住握手数据，黑名单边读边放。攒到上限还认不出来，才按 IP 判。
+    private func resolveTunnel(
+        _ flow: NEFilterSocketFlow,
+        key: ObjectIdentifier,
+        address: String,
+        handshake: Data,
+        passing count: Int,
+        policy: WebFilterPolicySnapshot
+    ) -> NEFilterDataVerdict {
+        if let hostname = HandshakeHostname.host(in: handshake) {
+            logger.info("""
+                BigDaddyWebFilter: tunnel to \(address, privacy: .public) carries \(hostname, privacy: .public)
+                """)
+            return resolve(flow, key: key, hostname: hostname, policy: policy)
+        }
+        if handshake.count >= Self.maxHandshakeBytes {
+            return resolve(flow, key: key, hostname: address, policy: policy)
+        }
+        if policy.requiresKnownHostname {
+            return NEFilterDataVerdict(
+                passBytes: 0, peekBytes: min(Self.maxHandshakeBytes, handshake.count + Self.handshakePeekBytes))
+        }
+        return NEFilterDataVerdict(passBytes: count, peekBytes: Self.handshakePeekBytes)
     }
 
     /// 新认出一个本机代理：在联网软件清单里打上标记。已有的连接不用重判——认出来只会让它从
@@ -741,6 +799,14 @@ final class FilterDataProvider: NEFilterDataProvider {
         guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess,
               let code else { return false }
         return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
+    /// 连向本机代理的出站流，按 sourceAppAuditToken 实测认不出发起程序（2026-12 在 macOS 27 上，
+    /// curl 和 node 经本机代理发的请求都认不出），再按 sourceProcessAuditToken 试一次。两个令牌在
+    /// 程序自己建连接时本该是同一个，只在系统进程代为建连接时不同。
+    private func loopbackClientIdentity(of flow: NEFilterSocketFlow) -> AppIdentity? {
+        guard #available(macOS 13.0, *) else { return nil }
+        return identityResolver.identity(of: flow.sourceProcessAuditToken)
     }
 
     private func remember(

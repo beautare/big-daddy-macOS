@@ -99,4 +99,19 @@ final class ProxyRequestTargetTests: XCTestCase {
         )
         XCTAssertEqual(parse([0x04, 0x01, 0x01, 0xbb, 0, 0, 0, 1, 0x00] + Array("x.c".utf8)), .needMoreData)
     }
+
+    // MARK: - 只写了 IP 的目的地
+
+    /// 本地解析域名的 SOCKS5、SOCKS4、CONNECT IP：网址只能从之后隧道里的握手包读，光凭 IP 判，
+    /// 黑名单会放过被禁网站、白名单会误拦名单里的网站
+    func testOnlyTunnelsToBareAddressesNeedTheTunnelHostname() {
+        XCTAssertTrue(ProxyRequestTarget.needsTunnelHostname(host: "157.240.1.35", kind: .socks5))
+        XCTAssertTrue(ProxyRequestTarget.needsTunnelHostname(host: "2001:db8::1", kind: .socks5))
+        XCTAssertTrue(ProxyRequestTarget.needsTunnelHostname(host: "157.240.1.35", kind: .socks4))
+        XCTAssertTrue(ProxyRequestTarget.needsTunnelHostname(host: "2001:db8::1", kind: .httpConnect))
+        XCTAssertFalse(ProxyRequestTarget.needsTunnelHostname(host: "www.facebook.com", kind: .socks5))
+        XCTAssertFalse(ProxyRequestTarget.needsTunnelHostname(host: "www.facebook.com", kind: .httpConnect))
+        // 绝对 URI 的请求本身就是要发的内容，后面没有隧道
+        XCTAssertFalse(ProxyRequestTarget.needsTunnelHostname(host: "157.240.1.35", kind: .httpForward))
+    }
 }

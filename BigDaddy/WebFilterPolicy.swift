@@ -237,7 +237,7 @@ struct AppNetworkActivity: Codable, Equatable {
     var connectionCount: Int
     var blockedCount: Int
     /// 在本机端口上接收过其他程序的代理请求：翻墙软件（Clash、Surge……）或别的本机代理。
-    /// 由过滤扩展按行为认出，见 FilterDataProvider.noteLocalProxy。
+    /// 由过滤扩展按行为认出，见 LocalProxyRegistry。
     var localProxy = false
 }
 

@@ -30,6 +30,9 @@ struct LocalProxyRegistry {
     private var proxyPorts: [UInt16: AppIdentity] = [:]
     private(set) var proxies: Set<AppIdentity> = []
 
+    /// 还在等另一边配对的记录数，不超过 maxPending。
+    var pendingCount: Int { accepted.count + requested.count }
+
     /// 入站回环流：identity accept 了一条从 clientPort 连到 proxyPort 的连接。
     /// 返回值是这次**新**认出的代理。
     mutating func noteAccepted(by identity: AppIdentity, proxyPort: UInt16, clientPort: UInt16, at now: Date) -> AppIdentity? {
@@ -122,6 +125,16 @@ enum ProxyRequestTarget {
         case 0x04: return socks4(bytes)
         default: return http(bytes)
         }
+    }
+
+    /// 目的地只写了 IP 的隧道请求（本地解析域名的 SOCKS5、SOCKS4、CONNECT IP:端口）：要访问的网址
+    /// 不在请求里，而在之后隧道里的 TLS / HTTP 握手里。绝对 URI 的 HTTP 请求本身就是要发的内容，
+    /// 后面没有隧道，不算。
+    static func needsTunnelHostname(host: String, kind: Kind) -> Bool {
+        guard kind != .httpForward else { return false }
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1
     }
 
     private static func http(_ bytes: [UInt8]) -> Result {
