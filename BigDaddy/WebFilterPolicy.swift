@@ -250,7 +250,7 @@ enum AppNetworkVerdict {
     /// 随时可以联网，或约定期间的 AGREEMENT 软件，以及系统服务和 BigDaddy 自己：
     /// 不再看"名单之外"的默认值，也不要求认出主机名
     case bypass
-    /// 家长认可的翻墙软件（本机代理）：除了 bypass 的待遇，它的 QUIC 也放行。它连代理服务器的
+    /// 翻墙软件（本机代理），家长没设成不能联网的：除了 bypass 的待遇，它的 QUIC 也放行。它连代理服务器的
     /// 连接既认不出网址、又可能走 QUIC（Hysteria2、TUIC），而孩子的流量在进入它之前已经按
     /// 网站规则查过了——系统代理模式查浏览器连本机代理端口的那一段，TUN 模式查浏览器自己的连接。
     case tunnel
@@ -501,13 +501,14 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
     /// 里的"，DNS、iCloud、系统更新、推送、时间同步连同 BigDaddy 自己的更新全被挡掉——名单里
     /// 的网站也因为解析不了域名而打不开。Safari 不在此列，见 AppIdentity.isSystemService。
     ///
-    /// isLocalProxy：这个程序在本机端口上接收过代理请求（翻墙软件）。家长还没给它设规则时
-    /// 按「不能联网」处理；设成可以联网的，就作为翻墙通道（tunnel）。
+    /// isLocalProxy：这个程序在本机端口上接收过代理请求（翻墙软件）。家长没给它设规则、或设成
+    /// 可以联网时，它作为翻墙通道（tunnel）照常可用——网站规则靠检查进入它之前的流量生效，
+    /// 不靠断它的网，家长什么都不做也能和翻墙软件配合工作。只有家长设成不能联网才断开。
     func appVerdict(for identity: AppIdentity?, isLocalProxy: Bool = false, at now: Date? = nil) -> AppNetworkVerdict {
         guard enabled, let identity else { return .none }
         if identity.isSystemService || identity.isBigDaddy { return .bypass }
         guard !identity.isPlatformBinary, !identity.signingIdentifier.hasPrefix("vip.bigdaddy.") else { return .none }
-        guard let rule = appRules.first(where: { $0.matches(identity) }) else { return isLocalProxy ? .block : .none }
+        guard let rule = appRules.first(where: { $0.matches(identity) }) else { return isLocalProxy ? .tunnel : .none }
         let allowed: AppNetworkVerdict = isLocalProxy ? .tunnel : .bypass
         switch rule.access {
         case .never: return .block

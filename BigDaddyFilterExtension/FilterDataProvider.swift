@@ -267,7 +267,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             return inspectHandshakeVerdict()
         }
 
-        // 翻墙软件：家长没认可的不能联网，认可的作为翻墙通道（见 AppNetworkVerdict.tunnel）
+        // 翻墙软件：除非家长设成不能联网，都作为翻墙通道照常可用（见 AppNetworkVerdict.tunnel）
         let isLocalProxy = isLocalProxy(identity)
         let appVerdict = policy.appVerdict(for: identity, isLocalProxy: isLocalProxy)
         recordAppActivity(identity, blocked: appVerdict == .block)
@@ -619,8 +619,8 @@ final class FilterDataProvider: NEFilterDataProvider {
         }
     }
 
-    /// 新认出一个本机代理：在联网软件清单里打上标记，并按新身份重新判定它已有的连接——家长还没
-    /// 认可的翻墙软件，此刻起不能联网。
+    /// 新认出一个本机代理：在联网软件清单里打上标记。已有的连接不用重判——认出来只会让它从
+    /// 普通软件变成翻墙通道，判定只会放宽；家长设成不能联网的，不管认没认出都已经拦着。
     private func localProxyDetected(_ identity: AppIdentity, port: UInt16) {
         logger.notice("""
             BigDaddyWebFilter: local proxy detected app=\(identity.signingIdentifier, privacy: .public) \
@@ -631,9 +631,6 @@ final class FilterDataProvider: NEFilterDataProvider {
         localProxyActivityKeys.insert(key)
         appActivity[key]?.localProxy = true
         policyLock.unlock()
-        DispatchQueue.main.async { [weak self] in
-            self?.reloadPolicy()
-        }
     }
 
     private func isLocalProxy(_ identity: AppIdentity?) -> Bool {
