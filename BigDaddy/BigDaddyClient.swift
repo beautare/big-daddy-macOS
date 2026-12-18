@@ -863,6 +863,7 @@ final class BigDaddyClient: @unchecked Sendable {
                 "signingIdentifier": activity.signingIdentifier,
                 "displayName": Self.displayName(atPath: activity.bundlePath, fallback: activity.signingIdentifier),
                 "browser": Self.isWebBrowser(atPath: activity.bundlePath),
+                "localProxy": activity.localProxy,
                 "lastSeenAt": BigDaddyDateFormatter.iso8601.string(from: activity.lastSeenAt),
                 "connectionCount": activity.connectionCount,
                 "blockedCount": activity.blockedCount,
@@ -1097,6 +1098,7 @@ final class BigDaddyClient: @unchecked Sendable {
     /// 水位线是服务端时刻，队列里的 reportedAt 是本机时刻：本机时钟慢 X 分钟时，不换算的话
     /// 家长点击之后 X 分钟内产生的常规记录也会被当成"点击前"删掉。
     private var serverClockOffsetMillis: Int64 = 0
+    private var timeReference: TrustedTimeReference?
     /// 被服务端限流后，不早于这个时刻再发补发请求。实时心跳撞到 429 时也会写这个值，
     /// 让补发一起退避——实时上报的优先级高于补发历史，不能让补发把当下的心跳挤掉。
     private var rateLimitedUntil: Date?
@@ -1155,8 +1157,25 @@ final class BigDaddyClient: @unchecked Sendable {
         guard let serverEpochMillis else { return }
         let localMillis = Int64(Date().timeIntervalSince1970 * 1000)
         backfillLock.lock()
-        defer { backfillLock.unlock() }
         serverClockOffsetMillis = serverEpochMillis - localMillis
+        let reference = TrustedClock.reference(serverEpochMillis: serverEpochMillis)
+        let replaced = reference.map { $0.supersedes(timeReference) } ?? false
+        if replaced { timeReference = reference }
+        backfillLock.unlock()
+        // 网站过滤按这个参照判定"现在"（见 TrustedTimeReference）。一次开机通常只换一次，
+        // 换了才重写过滤配置。
+        if replaced {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.webFilterConfigChangedNotification, object: self)
+            }
+        }
+    }
+
+    /// 最近一次心跳测得的可信时间参照，网站过滤和菜单里的每周计划状态用它判定"现在"
+    var trustedTimeReference: TrustedTimeReference? {
+        backfillLock.lock()
+        defer { backfillLock.unlock() }
+        return timeReference
     }
 
     /// 把服务端水位线换算成本机时钟下的时刻，再与队列里的 reportedAt 比较。

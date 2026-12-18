@@ -526,6 +526,128 @@
       "lockdownActive": false,
       "canOpen": true,
       "reason": "DEFAULT_OPEN"
+    },
+    {
+      "name": "几条约定规则都管得着时听最具体的：子域名按自己的计划开放",
+      "config": {
+        "enabled": true,
+        "revision": 1,
+        "mode": "BLOCK_SELECTED",
+        "blockedDomains": [
+          {
+            "domain": "youtube.com",
+            "includeSubdomains": true,
+            "category": "ENTERTAINMENT",
+            "weeklyPlanId": "weekend"
+          },
+          {
+            "domain": "music.youtube.com",
+            "includeSubdomains": true,
+            "category": "ENTERTAINMENT",
+            "weeklyPlanId": "evening"
+          }
+        ],
+        "allowedDomains": [],
+        "weeklyPlans": [
+          {
+            "id": "evening",
+            "name": "晚上",
+            "enabled": true,
+            "timeZone": "Asia/Shanghai",
+            "windows": [
+              {
+                "daysOfWeek": [
+                  3
+                ],
+                "startMinute": 1080,
+                "endMinute": 1200
+              }
+            ]
+          },
+          {
+            "id": "weekend",
+            "name": "周末",
+            "enabled": true,
+            "timeZone": "Asia/Shanghai",
+            "windows": [
+              {
+                "daysOfWeek": [
+                  6,
+                  7
+                ],
+                "startMinute": 0,
+                "endMinute": 1440
+              }
+            ]
+          }
+        ]
+      },
+      "host": "music.youtube.com",
+      "agreementOpen": false,
+      "lockdownActive": false,
+      "canOpen": true,
+      "reason": "WEEKLY_PLAN_OPEN"
+    },
+    {
+      "name": "几条约定规则都管得着时听最具体的：其余子域名按上级的计划",
+      "config": {
+        "enabled": true,
+        "revision": 1,
+        "mode": "BLOCK_SELECTED",
+        "blockedDomains": [
+          {
+            "domain": "youtube.com",
+            "includeSubdomains": true,
+            "category": "ENTERTAINMENT",
+            "weeklyPlanId": "weekend"
+          },
+          {
+            "domain": "music.youtube.com",
+            "includeSubdomains": true,
+            "category": "ENTERTAINMENT",
+            "weeklyPlanId": "evening"
+          }
+        ],
+        "allowedDomains": [],
+        "weeklyPlans": [
+          {
+            "id": "evening",
+            "name": "晚上",
+            "enabled": true,
+            "timeZone": "Asia/Shanghai",
+            "windows": [
+              {
+                "daysOfWeek": [
+                  3
+                ],
+                "startMinute": 1080,
+                "endMinute": 1200
+              }
+            ]
+          },
+          {
+            "id": "weekend",
+            "name": "周末",
+            "enabled": true,
+            "timeZone": "Asia/Shanghai",
+            "windows": [
+              {
+                "daysOfWeek": [
+                  6,
+                  7
+                ],
+                "startMinute": 0,
+                "endMinute": 1440
+              }
+            ]
+          }
+        ]
+      },
+      "host": "www.youtube.com",
+      "agreementOpen": false,
+      "lockdownActive": false,
+      "canOpen": false,
+      "reason": "AGREEMENT_CLOSED"
     }
   ]
 }

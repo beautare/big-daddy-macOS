@@ -305,6 +305,42 @@ final class WebFilterPolicyTests: XCTestCase {
             hostname: nil, isLikelyQUIC: false, identity: steam, under: policy, at: now))
     }
 
+    func testUnapprovedLocalProxyCannotConnectAndApprovedOneIsATunnel() {
+        let clash = AppIdentity(signingIdentifier: "com.west2online.ClashXPro", teamIdentifier: "MEWHFZ92DY", isPlatformBinary: false)
+        let blocked = [WebFilterRule(domain: "facebook.com", includeSubdomains: true, category: "ALWAYS_BLOCKED")]
+
+        // 家长还没给它设规则：作为翻墙软件按「不能联网」处理；没被认出是代理时照旧不受软件规则管
+        let unapproved = makeAppPolicy(blocked: blocked, apps: [])
+        XCTAssertEqual(unapproved.appVerdict(for: clash, isLocalProxy: true, at: now), .block)
+        XCTAssertEqual(unapproved.appVerdict(for: clash, at: now), .none)
+        XCTAssertTrue(WebFilterFlowDisposition.shouldTerminate(
+            hostname: nil, isLikelyQUIC: false, identity: clash, isLocalProxy: true, under: unapproved, at: now))
+
+        // 家长设成可以联网：作为翻墙通道，连代理服务器的连接认不出网址、走 QUIC 都放行，
+        // 白名单模式下也一样；网站「任何时候都不行」照样拦
+        for mode in [WebFilterMode.blockSelected, .allowSelected] {
+            let approved = makeAppPolicy(mode: mode, blocked: blocked, apps: [appRule("com.west2online.ClashXPro", "MEWHFZ92DY", .always)])
+            XCTAssertEqual(approved.appVerdict(for: clash, isLocalProxy: true, at: now), .tunnel)
+            XCTAssertFalse(WebFilterFlowDisposition.shouldTerminate(
+                hostname: nil, isLikelyQUIC: true, identity: clash, isLocalProxy: true, under: approved, at: now))
+            XCTAssertFalse(WebFilterFlowDisposition.shouldTerminate(
+                hostname: nil, isLikelyQUIC: false, identity: clash, isLocalProxy: true, under: approved, at: now))
+            XCTAssertFalse(approved.blocks(hostname: "www.google.com", identity: clash, isLocalProxy: true, at: now))
+            XCTAssertTrue(approved.blocks(hostname: "www.facebook.com", identity: clash, isLocalProxy: true, at: now))
+            // 同一个软件没被认出是代理时只是普通的「随时可以」：有网站限制就不放它的 QUIC
+            XCTAssertTrue(WebFilterFlowDisposition.shouldTerminate(
+                hostname: nil, isLikelyQUIC: true, identity: clash, under: approved, at: now))
+        }
+
+        let never = makeAppPolicy(apps: [appRule("com.west2online.ClashXPro", "MEWHFZ92DY", .never)])
+        XCTAssertEqual(never.appVerdict(for: clash, isLocalProxy: true, at: now), .block)
+        let agreement = makeAppPolicy(apps: [appRule("com.west2online.ClashXPro", "MEWHFZ92DY", .agreement)],
+                                      temporaryAllowedUntil: now.addingTimeInterval(600))
+        XCTAssertEqual(agreement.appVerdict(for: clash, isLocalProxy: true, at: now), .tunnel)
+        let disabled = makeAppPolicy(enabled: false, apps: [])
+        XCTAssertEqual(disabled.appVerdict(for: clash, isLocalProxy: true, at: now), .none)
+    }
+
     func testAgreementSiteStaysBlockedForAlwaysAppOutsideAgreement() {
         let policy = makeAppPolicy(
             blocked: [WebFilterRule(domain: "bilibili.com", includeSubdomains: true, category: "ENTERTAINMENT")],

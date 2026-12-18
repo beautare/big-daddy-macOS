@@ -336,13 +336,14 @@ final class WebFilterController: NSObject, OSSystemExtensionRequestDelegate {
         applyDesiredFilterState()
     }
 
-    func synchronize(configuration: WebFilterConfiguration, isDeviceBound: Bool) {
+    func synchronize(configuration: WebFilterConfiguration, isDeviceBound: Bool, timeReference: TrustedTimeReference?) {
         self.isDeviceBound = isDeviceBound
         currentPolicy = WebFilterPolicySnapshot(
             configuration: configuration,
             isDeviceBound: isDeviceBound,
             managementHost: URL(string: Bundle.main.object(forInfoDictionaryKey: "BigDaddyAPIBaseURL") as? String ?? "http://localhost:8009/api/v1")?.host,
-            managementAppIdentifier: Bundle.main.bundleIdentifier
+            managementAppIdentifier: Bundle.main.bundleIdentifier,
+            timeReference: timeReference
         )
 
         applyDesiredFilterState()
@@ -507,6 +508,14 @@ final class WebFilterController: NSObject, OSSystemExtensionRequestDelegate {
                 providerConfiguration.filterSockets = true
                 providerConfiguration.filterDataProviderBundleIdentifier = Self.extensionBundleIdentifier
                 providerConfiguration.organization = "BigDaddy"
+                // 主 App 刚启动、还没心跳过时手里没有时间参照。系统里那份策略是同一次开机里上一个
+                // 主 App 进程写的，参照照样有效，沿用它——否则这段空窗里扩展会退回墙钟。参照只从
+                // 这份 root 拥有的系统配置里取，不落用户可写的偏好文件，免得孩子伪造。
+                if self.currentPolicy.timeReference == nil,
+                   let previous = WebFilterPolicyTransport.policy(from: manager.providerConfiguration?.vendorConfiguration)?.timeReference,
+                   previous.bootSessionId == TrustedClock.bootSessionId {
+                    self.currentPolicy.timeReference = previous
+                }
                 do {
                     providerConfiguration.vendorConfiguration = try WebFilterPolicyTransport.vendorConfiguration(for: self.currentPolicy)
                 } catch {

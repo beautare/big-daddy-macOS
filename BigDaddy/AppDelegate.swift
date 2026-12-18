@@ -289,7 +289,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
         webFilterController.synchronize(
             configuration: client.config.webFilter,
-            isDeviceBound: client.config.bound
+            isDeviceBound: client.config.bound,
+            timeReference: client.trustedTimeReference
         )
         NotificationCenter.default.addObserver(
             self,
@@ -454,7 +455,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     @objc private func onWebFilterConfigChanged() {
         webFilterController.synchronize(
             configuration: client.config.webFilter,
-            isDeviceBound: client.config.bound
+            isDeviceBound: client.config.bound,
+            timeReference: client.trustedTimeReference
         )
         webFilterStatusRetryCount = 0
         scheduleWebFilterStatusReport()
@@ -622,11 +624,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let plans = filter.weeklyPlans.filter { assignedPlans.contains($0.id) }
         if client.config.bound && !plans.isEmpty {
             let submenu = NSMenu()
-            let now = Date()
-            let blocked = filter.weeklyPlansBlockedUntilEpochMillis.map { $0 == -1 || Int64(now.timeIntervalSince1970 * 1000) < $0 } ?? false
+            // 与过滤扩展同一个"现在"（见 TrustedClock），改系统时间不会让菜单显示成开放中
+            let now = TrustedClock.now(reference: client.trustedTimeReference)
+            let nowMillis = Int64(now.timeIntervalSince1970 * 1000)
+            let blocked = filter.weeklyPlansBlockedUntilEpochMillis.map { $0 == -1 || nowMillis < $0 } ?? false
+            // 时间约定进行中，挂在计划上的网站和软件此刻都能用，不能再说"等待开放时段"
+            let agreementOpen = filter.temporaryAllowedUntilEpochMillis.map { nowMillis < $0 } ?? false
             for plan in plans {
                 let status = !filter.enabled ? Localization.string(zh: "规则未开启", en: "Rules are off")
                     : blocked ? Localization.string(zh: "临时拦截中", en: "Temporarily blocked")
+                    : agreementOpen ? Localization.string(zh: "时间约定中，可以使用", en: "Open during time agreement")
                     : !plan.enabled ? Localization.string(zh: "计划已暂停", en: "Schedule paused")
                     : plan.isOpen(at: now) ? Localization.string(zh: "按计划开放中", en: "Scheduled access open")
                     : Localization.string(zh: "等待开放时段", en: "Waiting for scheduled access")

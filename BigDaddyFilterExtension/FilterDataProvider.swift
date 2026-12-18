@@ -3,7 +3,12 @@ import Foundation
 // 已废弃的类），isLikelyQUIC 里两个都要用到，所以那里一律写全限定名。
 import Network
 import NetworkExtension
+import os
 import Security
+
+/// 诊断日志。必须用 Logger 并把字段标成 public：NSLog 的内容在新系统的统一日志里整条记成
+/// `<private>`，按关键字永远搜不到（2026-12 真机上踩到的）。
+private let logger = Logger(subsystem: "vip.bigdaddy.monitor.web-filter-extension", category: "filter")
 
 /// 域名级内容过滤。
 ///
@@ -63,15 +68,19 @@ final class FilterDataProvider: NEFilterDataProvider {
         /// 等主机名、不掐 QUIC、认不出主机名也放行。约定到点时 reloadPolicy 会重新判定，
         /// AGREEMENT 软件的流在那时被掐断。
         let bypassesDefault: Bool
+        /// 连向本机回环地址。这类连接只有发给本机代理的那部分要管，主机名只认从代理请求里
+        /// 读出的目的地，见 resolveLoopback。
+        let viaLoopback: Bool
 
         init(flow: NEFilterSocketFlow, hostname: String?, awaitingHostname: Bool, sequence: UInt64,
-             identity: AppIdentity?, bypassesDefault: Bool) {
+             identity: AppIdentity?, bypassesDefault: Bool, viaLoopback: Bool) {
             self.flow = flow
             self.hostname = hostname
             self.awaitingHostname = awaitingHostname
             self.sequence = sequence
             self.identity = identity
             self.bypassesDefault = bypassesDefault
+            self.viaLoopback = viaLoopback
         }
     }
 
@@ -101,6 +110,8 @@ final class FilterDataProvider: NEFilterDataProvider {
     /// 联网软件清单变化后，最快多久把它刷进回执。回执是主 App 来拉的快照，每条连接都刷
     /// 一次没有意义，也会把热路径变重。
     private static let appActivityPublishInterval: TimeInterval = 60
+    /// 等下一个时段边界时一次最多等多久，见 scheduleReevaluation
+    private static let maxReevaluationWait: TimeInterval = 60
 
     /// 本 provider 进程的启动时刻，构造时取一次、此后不变。主 App 靠它回答"这个扩展在那段
     /// 空窗期里有没有重启过"（见 WebFilterController.extensionSurvivedGap）——**不能**用
@@ -125,6 +136,12 @@ final class FilterDataProvider: NEFilterDataProvider {
     private var lastAppActivityPublish = Date.distantPast
     private let identityResolver = AppIdentityResolver()
     private var nextFlowSequence: UInt64 = 0
+    /// 读出过代理请求的回环连接数，进 applied policy 那行日志，用来确认回环这条路一直通着
+    private var proxiedFlowCount = 0
+    /// 认出来的本机代理（翻墙软件），见 LocalProxyRegistry
+    private var localProxies = LocalProxyRegistry()
+    /// 认出来的本机代理在联网软件清单里的键（appActivityKey），上报时据此打上 localProxy
+    private var localProxyActivityKeys: Set<String> = []
     private var boundaryWork: DispatchWorkItem?
     private var configurationObservation: NSKeyValueObservation?
     /// 回执服务端。主 App 靠它知道"provider 到底应用了哪个 revision"，家长端的
@@ -132,7 +149,7 @@ final class FilterDataProvider: NEFilterDataProvider {
     /// NEMachServiceName）时为 nil：过滤照常工作，只是家长端会一直显示"状态未知"。
     private let ipcListener: WebFilterProviderIPCListener? = {
         guard let machServiceName = WebFilterIPC.providerMachServiceName() else {
-            NSLog("BigDaddyWebFilter: no mach service name in Info.plist, acknowledgement channel disabled")
+            logger.error("BigDaddyWebFilter: no mach service name in Info.plist, acknowledgement channel disabled")
             return nil
         }
         return WebFilterProviderIPCListener(
@@ -147,7 +164,50 @@ final class FilterDataProvider: NEFilterDataProvider {
             self?.reloadPolicy()
         }
         reloadPolicy()
-        completionHandler(nil)
+        // 规则只是让回环流量也进来，其余流量照旧全部交给 handleNewFlow（defaultAction）。
+        // 下发失败时照常启动：那只是回到"看不见回环"的老样子，不能为此让整个过滤停掉。
+        apply(NEFilterSettings(rules: Self.loopbackRules(), defaultAction: .filterData)) { error in
+            if let error {
+                logger.error("BigDaddyWebFilter: loopback rules failed: \(String(describing: error), privacy: .public)")
+            }
+            completionHandler(nil)
+        }
+    }
+
+    /// 回环流量默认不经过内容过滤器：NEFilterSettings 的文档写明它的默认动作是放行且改不了，
+    /// 除非规则里显式列出。翻墙软件的系统代理模式下，浏览器的连接全都连向 127.0.0.1 的代理
+    /// 端口，不列出来就整个看不见，网站规则形同虚设（2026-12 真机实测：列出之后收得到）。
+    /// 出站入站都要：出站那一侧读代理请求，入站那一侧（代理 accept 出来的 socket）认出谁是代理。
+    /// 只列 TCP：代理请求都在 TCP 上。
+    private static func loopbackRules() -> [NEFilterRule] {
+        [("127.0.0.0", 8), ("::1", 128)].map { address, prefix in
+            NEFilterRule(networkRule: loopbackNetworkRule(address: address, prefix: prefix), action: .filterData)
+        }
+    }
+
+    private static func loopbackNetworkRule(address: String, prefix: Int) -> NENetworkRule {
+        #if compiler(>=6.0)
+        // macOS 15 起旧的 NWHostEndpoint 写法收不到回环流量（Apple 开发者论坛上的实测），
+        // 必须用不废弃的新初始化方法。
+        if #available(macOS 15.0, *) {
+            return NENetworkRule(
+                remoteNetworkEndpoint: .hostPort(host: Network.NWEndpoint.Host(address), port: .any),
+                remotePrefix: prefix,
+                localNetworkEndpoint: nil,
+                localPrefix: 0,
+                protocol: .TCP,
+                direction: .any
+            )
+        }
+        #endif
+        return NENetworkRule(
+            remoteNetwork: NWHostEndpoint(hostname: address, port: "0"),
+            remotePrefix: prefix,
+            localNetwork: nil,
+            localPrefix: 0,
+            protocol: .TCP,
+            direction: .any
+        )
     }
 
     override func stopFilter(
@@ -161,6 +221,8 @@ final class FilterDataProvider: NEFilterDataProvider {
         trackedFlows.removeAll()
         accessRequests.removeAll()
         appActivity.removeAll()
+        localProxies = LocalProxyRegistry()
+        localProxyActivityKeys.removeAll()
         // 策略一并清回默认值：被叫停之后就不该再留着一份"要拦什么"的记忆。provider 进程
         // 未必随过滤停止而退出，而"停掉再开"之间这台机器可能已经换了家庭（解绑会让后端删掉
         // 设备行、级联重建配置）。下次 startFilter 会走 reloadPolicy 重新读，不依赖这里留下
@@ -186,29 +248,50 @@ final class FilterDataProvider: NEFilterDataProvider {
         // 软件规则不需要主机名，第一时间就能下结论：游戏的裸 IP、自定义 UDP 连接都在这里拦下，
         // 不用等握手包。身份解析有缓存，同一个进程只解析一次。
         let identity = identityResolver.identity(of: socketFlow.sourceAppAuditToken)
-        let appVerdict = policy.appVerdict(for: identity)
+
+        // 连向本机的连接：本机程序之间的通信一律放行，只管发给本机代理的那部分，而那要等
+        // 读到请求才知道（resolveLoopback）。软件规则也放到那时再判——被禁止联网的软件走
+        // 系统代理，同样在那里拦下。代理那一侧 accept 出来的入站流只用来认出谁是代理，当场放行。
+        if let remote = remoteAddress(of: socketFlow), Self.isLoopback(remote.host) {
+            if socketFlow.direction == .inbound {
+                if let identity, let proxyPort = localPort(of: socketFlow) {
+                    policyLock.lock()
+                    let detected = localProxies.noteAccepted(by: identity, proxyPort: proxyPort, clientPort: remote.port, at: Date())
+                    policyLock.unlock()
+                    detected.map { localProxyDetected($0, port: proxyPort) }
+                }
+                return .allow()
+            }
+            remember(socketFlow, hostname: nil, awaitingHostname: true, identity: identity,
+                     bypassesDefault: false, viaLoopback: true)
+            return inspectHandshakeVerdict()
+        }
+
+        // 翻墙软件：家长没认可的不能联网，认可的作为翻墙通道（见 AppNetworkVerdict.tunnel）
+        let isLocalProxy = isLocalProxy(identity)
+        let appVerdict = policy.appVerdict(for: identity, isLocalProxy: isLocalProxy)
         recordAppActivity(identity, blocked: appVerdict == .block)
         if appVerdict == .block {
             return .drop()
         }
-        let bypassesDefault = appVerdict == .bypass
+        let bypassesDefault = appVerdict == .bypass || appVerdict == .tunnel
 
         // 快速路径：系统已经知道这条流要去哪儿（Safari、走 NSURLSession 的原生 App）。
         // 不用等握手，也不用解析任何东西。
         if let hostname = systemHostname(for: socketFlow) {
-            if policy.blocks(hostname: hostname, identity: identity)
+            if policy.blocks(hostname: hostname, identity: identity, isLocalProxy: isLocalProxy)
                 && !permitsManagementConnection(socketFlow, hostname: hostname, policy: policy) {
                 recordAccessRequestIfNeeded(hostname)
                 return .drop()
             }
             remember(socketFlow, hostname: hostname, awaitingHostname: false,
-                     identity: identity, bypassesDefault: bypassesDefault)
+                     identity: identity, bypassesDefault: bypassesDefault, viaLoopback: false)
             return stayAttachedNewFlowVerdict()
         }
 
         // 系统不知道——Chromium 系浏览器的常态。让它把握手包给我们看，从 SNI 里读。
         remember(socketFlow, hostname: nil, awaitingHostname: true,
-                 identity: identity, bypassesDefault: bypassesDefault)
+                 identity: identity, bypassesDefault: bypassesDefault, viaLoopback: false)
         return inspectHandshakeVerdict()
     }
 
@@ -231,6 +314,12 @@ final class FilterDataProvider: NEFilterDataProvider {
             // 早就判过了，这次回调只是"保持挂载"的例行招呼
             return passThroughVerdict()
         }
+        if tracked.viaLoopback {
+            tracked.handshake.append(readBytes)
+            let request = tracked.handshake
+            policyLock.unlock()
+            return resolveLoopback(socketFlow, key: key, request: request, passing: readBytes.count, policy: policy)
+        }
         // "随时可以联网"的软件不受"名单之外都打不开"约束，也就不必扣住握手等主机名；
         // 读主机名只是为了执行「任何时候都不行」的网站。
         let holdsForHostname = policy.requiresKnownHostname && !tracked.bypassesDefault
@@ -240,6 +329,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             tracked.handshake.append(readBytes)
         }
         let handshake = tracked.handshake
+        let isLocalProxy = localProxies.isLocalProxy(tracked.identity)
         policyLock.unlock()
 
         if let hostname = HandshakeHostname.host(in: handshake) {
@@ -264,7 +354,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         }
         // 新连接和已建立连接使用相同判定；软件放行不能绕过网站规则。
         if quic && WebFilterFlowDisposition.shouldTerminate(
-            hostname: nil, isLikelyQUIC: true, identity: tracked.identity, under: policy
+            hostname: nil, isLikelyQUIC: true, identity: tracked.identity, isLocalProxy: isLocalProxy, under: policy
         ) {
             forget(key)
             return .drop()
@@ -309,6 +399,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         let unresolved = policy.requiresKnownHostname
             && tracked?.awaitingHostname == true
             && tracked?.bypassesDefault == false
+            && tracked?.viaLoopback == false
         policyLock.unlock()
         return unresolved ? .drop() : .allow()
     }
@@ -347,6 +438,9 @@ final class FilterDataProvider: NEFilterDataProvider {
         var udpCount = 0
         var quicCount = 0
         for (key, tracked) in trackedFlows {
+            // 连向本机的连接只按读出的代理目的地判。还没读出来的多半是本机程序之间的通信，
+            // 系统给的主机名是 localhost 一类，拿去判白名单会把它们误掐。
+            if tracked.viaLoopback && tracked.hostname == nil { continue }
             // 主机名优先用已经认出来的那个；没有就再问一次系统——remoteHostname 可能
             // 在 handleNewFlow 之后才被填上，当场重读能让这类流赶上这次策略变化。
             let hostname = tracked.hostname ?? systemHostname(for: tracked.flow)
@@ -363,6 +457,7 @@ final class FilterDataProvider: NEFilterDataProvider {
                 isLikelyQUIC: quic,
                 isManagementApp: isManagementFlow && isManagementApp(tracked.flow, policy: nextPolicy),
                 identity: tracked.identity,
+                isLocalProxy: localProxies.isLocalProxy(tracked.identity),
                 under: nextPolicy
             )
             if shouldDrop {
@@ -374,6 +469,8 @@ final class FilterDataProvider: NEFilterDataProvider {
             }
         }
         let trackedCount = trackedFlows.count
+        let proxiedCount = proxiedFlowCount
+        let proxies = localProxies.proxies.map(\.signingIdentifier).sorted().joined(separator: ",")
         policyLock.unlock()
 
         for flow in flowsToDrop {
@@ -389,12 +486,15 @@ final class FilterDataProvider: NEFilterDataProvider {
         //     病在 update(_:using:.drop()) 那一层；
         //   · udp>0 而 quic=0 ⇒ isLikelyQUIC 瞎了，HTTP/3 正在完全绕过黑名单。
         //     这正是"bilibili 秒拦、youtube 怎么都拦不住"那次故障的确诊信号。
-        NSLog("""
-            BigDaddyWebFilter: applied policy revision=\(nextPolicy.revision) \
-            enforcing=\(nextPolicy.enabled) rules=\(nextPolicy.blockedDomains.count) \
-            appRules=\(nextPolicy.appRules.count) \
-            dropped=\(flowsToDrop.count) tracked=\(trackedCount) \
-            udp=\(udpCount) quic=\(quicCount)
+        //   · 开着翻墙软件的系统代理却 proxied=0 ⇒ 回环规则失效，经代理的网站全都绕过规则；
+        //     proxies 为空 ⇒ 没认出代理，它连代理服务器的连接被当成普通软件判。
+        logger.notice("""
+            BigDaddyWebFilter: applied policy revision=\(nextPolicy.revision, privacy: .public) \
+            enforcing=\(nextPolicy.enabled, privacy: .public) rules=\(nextPolicy.blockedDomains.count, privacy: .public) \
+            appRules=\(nextPolicy.appRules.count, privacy: .public) \
+            dropped=\(flowsToDrop.count, privacy: .public) tracked=\(trackedCount, privacy: .public) \
+            udp=\(udpCount, privacy: .public) quic=\(quicCount, privacy: .public) \
+            proxied=\(proxiedCount, privacy: .public) proxies=[\(proxies, privacy: .public)]
             """)
 
         // 回执只在"这份策略确实是当前生效的那份"时才发：期间又来了一次更新的话，
@@ -410,16 +510,36 @@ final class FilterDataProvider: NEFilterDataProvider {
             let current = self.policy == nextPolicy
             self.policyLock.unlock()
             guard current else { return }
-            self.boundaryWork?.cancel()
-            self.boundaryWork = nil
-            let now = Date()
-            if let boundary = nextPolicy.nextReevaluation(after: now) {
-                let work = DispatchWorkItem { [weak self] in self?.reloadPolicy() }
-                self.boundaryWork = work
-                DispatchQueue.main.asyncAfter(wallDeadline: .now() + boundary.timeIntervalSince(now), execute: work)
-            }
+            self.scheduleReevaluation(for: nextPolicy)
         }
         publishAcknowledgement(for: nextPolicy)
+    }
+
+    /// 到下一个时段边界（开放时段起止、约定结束、临时拦截结束）时重新判定已有连接。
+    ///
+    /// 边界按可信时间算（见 TrustedClock），等待却不能用墙钟定时：孩子把系统时间往回拨，墙钟
+    /// 定时器就迟迟不响，开放时段结束了已经建立的连接还掐不掉。所以用不受改钟影响的
+    /// DispatchTime，且一次最多等 maxReevaluationWait：它在睡眠期间不走，醒来后最多再过这么久
+    /// 就会重新对一次表。没到边界只是重新排一次，不重读策略。
+    private func scheduleReevaluation(for policy: WebFilterPolicySnapshot) {
+        boundaryWork?.cancel()
+        boundaryWork = nil
+        guard let boundary = policy.nextReevaluation(after: policy.currentTime()) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.policyLock.lock()
+            let current = self.policy == policy
+            self.policyLock.unlock()
+            guard current else { return }
+            if policy.currentTime() >= boundary {
+                self.reloadPolicy()
+            } else {
+                self.scheduleReevaluation(for: policy)
+            }
+        }
+        boundaryWork = work
+        let wait = min(max(boundary.timeIntervalSince(policy.currentTime()), 0), Self.maxReevaluationWait)
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     // MARK: - 判定与记账
@@ -432,8 +552,9 @@ final class FilterDataProvider: NEFilterDataProvider {
     ) -> NEFilterDataVerdict {
         policyLock.lock()
         let identity = trackedFlows[key]?.identity
+        let isLocalProxy = localProxies.isLocalProxy(identity)
         policyLock.unlock()
-        let blocked = policy.blocks(hostname: hostname, identity: identity)
+        let blocked = policy.blocks(hostname: hostname, identity: identity, isLocalProxy: isLocalProxy)
             && !permitsManagementConnection(flow, hostname: hostname, policy: policy)
         if blocked {
             recordAccessRequestIfNeeded(hostname)
@@ -448,6 +569,77 @@ final class FilterDataProvider: NEFilterDataProvider {
         }
         policyLock.unlock()
         return blocked ? .drop() : passThroughVerdict()
+    }
+
+    /// 连向本机的连接。系统代理模式下浏览器的连接全在这里：目的地写在发给代理的第一段请求里
+    /// （ProxyRequestTarget），认出来就和直连一样按网站规则判，之后保持挂载，策略变化时照样
+    /// 能掐断；认定不是代理请求的（本机程序之间的通信）立即终局放行、不再跟踪。
+    ///
+    /// 数据一律边读边放：代理收全请求之前不会替它连出去，所以放出去的半截请求泄露不了什么；
+    /// 而 SOCKS5 的问候不放出去，客户端就永远等不到发请求的那一步。
+    ///
+    /// 发到已认出的代理端口、却读不出目的地的连接（别的代理协议、连代理用 TLS……）：去向我们
+    /// 看不到，生效期间一律掐断——黑名单模式也一样，否则这就是一条绕开网站规则的路。
+    private func resolveLoopback(
+        _ flow: NEFilterSocketFlow,
+        key: ObjectIdentifier,
+        request: Data,
+        passing count: Int,
+        policy: WebFilterPolicySnapshot
+    ) -> NEFilterDataVerdict {
+        let proxyPort = remoteAddress(of: flow)?.port ?? 0
+        switch ProxyRequestTarget.parse(request) {
+        case .needMoreData where request.count < Self.maxHandshakeBytes:
+            return NEFilterDataVerdict(passBytes: count, peekBytes: Self.handshakePeekBytes)
+        case .needMoreData, .notProxy:
+            forget(key)
+            policyLock.lock()
+            let toProxy = localProxies.isProxyPort(proxyPort)
+            policyLock.unlock()
+            guard policy.enabled && toProxy else { return .allow() }
+            logger.notice("BigDaddyWebFilter: dropped unreadable request to local proxy port=\(proxyPort, privacy: .public)")
+            return .drop()
+        case let .target(host, kind):
+            policyLock.lock()
+            let identity = trackedFlows[key]?.identity
+            proxiedFlowCount += 1
+            let detected = localPort(of: flow).flatMap {
+                localProxies.noteProxyRequest(proxyPort: proxyPort, clientPort: $0, at: Date())
+            }
+            policyLock.unlock()
+            detected.map { localProxyDetected($0, port: proxyPort) }
+            // 经代理上网的软件直连的只有本机，联网软件清单要按它发出的代理请求来记
+            recordAppActivity(identity, blocked: policy.appVerdict(for: identity) == .block)
+            let verdict = resolve(flow, key: key, hostname: host, policy: policy)
+            logger.info("""
+                BigDaddyWebFilter: proxied \(kind.rawValue, privacy: .public) port=\(proxyPort, privacy: .public) \
+                app=\(identity?.signingIdentifier ?? "?", privacy: .public) target=\(host, privacy: .public)
+                """)
+            return verdict
+        }
+    }
+
+    /// 新认出一个本机代理：在联网软件清单里打上标记，并按新身份重新判定它已有的连接——家长还没
+    /// 认可的翻墙软件，此刻起不能联网。
+    private func localProxyDetected(_ identity: AppIdentity, port: UInt16) {
+        logger.notice("""
+            BigDaddyWebFilter: local proxy detected app=\(identity.signingIdentifier, privacy: .public) \
+            team=\(identity.teamIdentifier ?? "-", privacy: .public) port=\(port, privacy: .public)
+            """)
+        policyLock.lock()
+        let key = appActivityKey(for: identity)
+        localProxyActivityKeys.insert(key)
+        appActivity[key]?.localProxy = true
+        policyLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.reloadPolicy()
+        }
+    }
+
+    private func isLocalProxy(_ identity: AppIdentity?) -> Bool {
+        policyLock.lock()
+        defer { policyLock.unlock() }
+        return localProxies.isLocalProxy(identity)
     }
 
     private func recordAccessRequestIfNeeded(_ hostname: String) {
@@ -481,6 +673,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         )
         entry.lastSeenAt = now
         entry.connectionCount += 1
+        entry.localProxy = localProxyActivityKeys.contains(key)
         if blocked { entry.blockedCount += 1 }
         appActivity[key] = entry
         if appActivity.count > Self.maxAppActivity,
@@ -555,7 +748,7 @@ final class FilterDataProvider: NEFilterDataProvider {
 
     private func remember(
         _ flow: NEFilterSocketFlow, hostname: String?, awaitingHostname: Bool,
-        identity: AppIdentity?, bypassesDefault: Bool
+        identity: AppIdentity?, bypassesDefault: Bool, viaLoopback: Bool
     ) {
         policyLock.lock()
         nextFlowSequence += 1
@@ -565,7 +758,8 @@ final class FilterDataProvider: NEFilterDataProvider {
             awaitingHostname: awaitingHostname,
             sequence: nextFlowSequence,
             identity: identity,
-            bypassesDefault: bypassesDefault
+            bypassesDefault: bypassesDefault,
+            viaLoopback: viaLoopback
         )
         evictOldestTrackedFlowsIfNeeded()
         policyLock.unlock()
@@ -574,11 +768,18 @@ final class FilterDataProvider: NEFilterDataProvider {
     /// 调用方必须已经持有 policyLock。
     private func evictOldestTrackedFlowsIfNeeded() {
         guard trackedFlows.count > Self.maxTrackedFlows else { return }
+        // 还在等握手认主机名的流不淘汰：handleOutboundData 对跟踪表里查不到的流一律放行，
+        // 淘汰掉它们等于在"名单之外都打不开"时把还没认出来的连接直接放过去。这类流几个
+        // 来回就会认出来或被掐掉，留着不会撑大跟踪表。
         let survivors = trackedFlows
-            .sorted { $0.value.sequence > $1.value.sequence }
+            .sorted { lhs, rhs in
+                lhs.value.awaitingHostname != rhs.value.awaitingHostname
+                    ? lhs.value.awaitingHostname
+                    : lhs.value.sequence > rhs.value.sequence
+            }
             .prefix(Self.trackedFlowLowWaterMark)
         trackedFlows = Dictionary(uniqueKeysWithValues: survivors.map { ($0.key, $0.value) })
-        NSLog("BigDaddyWebFilter: tracked flow table trimmed to \(trackedFlows.count)")
+        logger.notice("BigDaddyWebFilter: tracked flow table trimmed to \(self.trackedFlows.count, privacy: .public)")
     }
 
     private func forget(_ key: ObjectIdentifier) {
@@ -633,6 +834,36 @@ final class FilterDataProvider: NEFilterDataProvider {
         // 所以这里**不**把它当主机名用——那正是老实现"看起来读到了、其实是个 IP"
         // 的来源。真的只有 IP 时，交给握手包解析去认。
         return nil
+    }
+
+    /// 远端地址与端口。新系统优先用没废弃的 remoteFlowEndpoint，取不到再回落到
+    /// remoteEndpoint，和 isLikelyQUIC 同样的两条路（编译期闸门的缘由见那里的注释）。
+    private func remoteAddress(of flow: NEFilterSocketFlow) -> (host: String, port: UInt16)? {
+        #if compiler(>=6.0)
+        if #available(macOS 15.0, *), case let .hostPort(host, port)? = flow.remoteFlowEndpoint {
+            return ("\(host)", port.rawValue)
+        }
+        #endif
+        if let endpoint = flow.remoteEndpoint as? NWHostEndpoint, let port = UInt16(endpoint.port) {
+            return (endpoint.hostname, port)
+        }
+        return nil
+    }
+
+    /// 本地端口。出站流要等连接建立之后才一定有值，所以只在读到数据时取。
+    private func localPort(of flow: NEFilterSocketFlow) -> UInt16? {
+        #if compiler(>=6.0)
+        if #available(macOS 15.0, *), case let .hostPort(_, port)? = flow.localFlowEndpoint {
+            return port.rawValue
+        }
+        #endif
+        return (flow.localEndpoint as? NWHostEndpoint).flatMap { UInt16($0.port) }
+    }
+
+    private static func isLoopback(_ host: String) -> Bool {
+        if let address = IPv4Address(host) { return address.isLoopback }
+        if let address = IPv6Address(host) { return address.isLoopback || address.asIPv4?.isLoopback == true }
+        return host == "localhost"
     }
 
     /// 像不像 QUIC：UDP + 远端 443。**只是补充信号，不是主判据。**

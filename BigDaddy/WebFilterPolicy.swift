@@ -66,6 +66,67 @@ struct WeeklyAccessPlan: Codable, Equatable {
     }
 }
 
+/// 一次心跳测得的服务端时刻，钉在本机"开机以来的连续时钟"上。
+///
+/// 每周计划和时间约定都按时刻判定，判定用的却不能是墙钟：有管理员权限的孩子把系统时间拨进
+/// 开放时段，或者在时间约定里把时间往回拨，墙钟就替他开门。CLOCK_MONOTONIC 在 Darwin 上
+/// 从开机起连续计数（睡眠也照走），改系统时间改不动它——所以"服务端时刻 + 此后经过的连续
+/// 时钟"就是一个孩子改不了的现在。连续时钟每次开机归零，换了开机会话这个参照就作废，用
+/// bootSessionId 区分。
+struct TrustedTimeReference: Codable, Equatable {
+    let serverEpochMillis: Int64
+    let monotonicNanos: UInt64
+    let bootSessionId: String
+
+    /// 把参照替换掉的门槛：同一次开机里连续时钟和服务端时钟的漂移远小于它，超过它说明服务端
+    /// 时钟被校正过。参照一次开机只需下发一次，没必要每拍心跳都重写一遍过滤配置。
+    static let replacementTolerance: TimeInterval = 30
+
+    func supersedes(_ current: TrustedTimeReference?) -> Bool {
+        guard let current, current.bootSessionId == bootSessionId,
+              monotonicNanos >= current.monotonicNanos else { return true }
+        let predicted = TrustedClock.now(reference: current, wall: Date(), monotonic: monotonicNanos, bootSessionId: bootSessionId)
+        let actual = Date(timeIntervalSince1970: Double(serverEpochMillis) / 1000)
+        return abs(predicted.timeIntervalSince(actual)) > Self.replacementTolerance
+    }
+}
+
+enum TrustedClock {
+    static func monotonicNanos() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_MONOTONIC)
+    }
+
+    static let bootSessionId: String? = {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else { return nil }
+        return String(cString: buffer)
+    }()
+
+    static func reference(serverEpochMillis: Int64) -> TrustedTimeReference? {
+        bootSessionId.map {
+            TrustedTimeReference(serverEpochMillis: serverEpochMillis, monotonicNanos: monotonicNanos(), bootSessionId: $0)
+        }
+    }
+
+    /// 可信的现在。同一次开机里完全不看墙钟；参照作废时（重启后还没联上服务端）只能用墙钟，
+    /// 但不早于上次测得的服务端时刻——往回拨的时间至少拨不过那一刻。
+    static func now(
+        reference: TrustedTimeReference?,
+        wall: Date = Date(),
+        monotonic: UInt64 = monotonicNanos(),
+        bootSessionId: String? = bootSessionId
+    ) -> Date {
+        guard let reference else { return wall }
+        let measured = Date(timeIntervalSince1970: Double(reference.serverEpochMillis) / 1000)
+        guard reference.bootSessionId == bootSessionId, monotonic >= reference.monotonicNanos else {
+            return max(wall, measured)
+        }
+        return measured.addingTimeInterval(Double(monotonic - reference.monotonicNanos) / 1_000_000_000)
+    }
+}
+
 enum WebFilterMode: String, Codable {
     case blockSelected = "BLOCK_SELECTED"
     case allowSelected = "ALLOW_SELECTED"
@@ -175,6 +236,9 @@ struct AppNetworkActivity: Codable, Equatable {
     var lastSeenAt: Date
     var connectionCount: Int
     var blockedCount: Int
+    /// 在本机端口上接收过其他程序的代理请求：翻墙软件（Clash、Surge……）或别的本机代理。
+    /// 由过滤扩展按行为认出，见 FilterDataProvider.noteLocalProxy。
+    var localProxy = false
 }
 
 /// 软件规则对一条连接的结论
@@ -186,6 +250,10 @@ enum AppNetworkVerdict {
     /// 随时可以联网，或约定期间的 AGREEMENT 软件，以及系统服务和 BigDaddy 自己：
     /// 不再看"名单之外"的默认值，也不要求认出主机名
     case bypass
+    /// 家长认可的翻墙软件（本机代理）：除了 bypass 的待遇，它的 QUIC 也放行。它连代理服务器的
+    /// 连接既认不出网址、又可能走 QUIC（Hysteria2、TUIC），而孩子的流量在进入它之前已经按
+    /// 网站规则查过了——系统代理模式查浏览器连本机代理端口的那一段，TUN 模式查浏览器自己的连接。
+    case tunnel
 }
 
 /// 白名单拦截到的网站只作为家长的候选项：客户端绝不因此自动放行。
@@ -307,6 +375,8 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
     let managementHost: String?
     let managementAppIdentifier: String?
     let appliedAt: Date
+    /// 判定"现在"用的可信时间参照，见 TrustedTimeReference。旧主 App 写的策略没有它，退回墙钟。
+    var timeReference: TrustedTimeReference?
 
     /// blockedDomains 的预归一化索引。**不参与编码，也不参与相等判断**——它完全由
     /// blockedDomains 决定，是同一份数据的另一种摆法，编进 vendorConfiguration 只会
@@ -319,7 +389,8 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, enabled, revision, blockedDomains, mode, allowedDomains, appRules,
-             weeklyPlans, weeklyPlansBlockedUntilEpochMillis, temporaryAllowedUntilEpochMillis, managementHost, managementAppIdentifier, appliedAt
+             weeklyPlans, weeklyPlansBlockedUntilEpochMillis, temporaryAllowedUntilEpochMillis, managementHost, managementAppIdentifier, appliedAt,
+             timeReference
     }
 
     init(
@@ -327,7 +398,8 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
         isDeviceBound: Bool,
         managementHost: String? = nil,
         managementAppIdentifier: String? = nil,
-        appliedAt: Date = Date()
+        appliedAt: Date = Date(),
+        timeReference: TrustedTimeReference? = nil
     ) {
         self.schemaVersion = Self.schemaVersion
         self.enabled = isDeviceBound && configuration.enabled
@@ -342,6 +414,7 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
         self.managementHost = managementHost
         self.managementAppIdentifier = managementAppIdentifier
         self.appliedAt = appliedAt
+        self.timeReference = timeReference
         self.alwaysBlockedMatcher = DomainMatcher(rules: configuration.blockedDomains.filter { $0.category != "ENTERTAINMENT" })
         self.entertainmentMatcher = DomainMatcher(rules: configuration.blockedDomains.filter { $0.category == "ENTERTAINMENT" })
         self.allowedMatcher = DomainMatcher(rules: configuration.allowedDomains)
@@ -362,6 +435,7 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
         managementHost = try container.decodeIfPresent(String.self, forKey: .managementHost)
         managementAppIdentifier = try container.decodeIfPresent(String.self, forKey: .managementAppIdentifier)
         appliedAt = try container.decode(Date.self, forKey: .appliedAt)
+        timeReference = try container.decodeIfPresent(TrustedTimeReference.self, forKey: .timeReference)
         alwaysBlockedMatcher = DomainMatcher(rules: blockedDomains.filter { $0.category != "ENTERTAINMENT" })
         entertainmentMatcher = DomainMatcher(rules: blockedDomains.filter { $0.category == "ENTERTAINMENT" })
         allowedMatcher = DomainMatcher(rules: allowedDomains)
@@ -381,6 +455,12 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
             && lhs.managementHost == rhs.managementHost
             && lhs.managementAppIdentifier == rhs.managementAppIdentifier
             && lhs.appliedAt == rhs.appliedAt
+            && lhs.timeReference == rhs.timeReference
+    }
+
+    /// 判定用的现在：不信墙钟，见 TrustedClock
+    func currentTime() -> Date {
+        TrustedClock.now(reference: timeReference)
     }
 
     var requiresKnownHostname: Bool { enabled && mode == .allowSelected }
@@ -420,16 +500,19 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
     /// 明确列出的「任何时候都不行」「约好的时间里才可以」照样拦。少了这一条，一开"只放名单
     /// 里的"，DNS、iCloud、系统更新、推送、时间同步连同 BigDaddy 自己的更新全被挡掉——名单里
     /// 的网站也因为解析不了域名而打不开。Safari 不在此列，见 AppIdentity.isSystemService。
-    func appVerdict(for identity: AppIdentity?, at now: Date = Date()) -> AppNetworkVerdict {
+    ///
+    /// isLocalProxy：这个程序在本机端口上接收过代理请求（翻墙软件）。家长还没给它设规则时
+    /// 按「不能联网」处理；设成可以联网的，就作为翻墙通道（tunnel）。
+    func appVerdict(for identity: AppIdentity?, isLocalProxy: Bool = false, at now: Date? = nil) -> AppNetworkVerdict {
         guard enabled, let identity else { return .none }
         if identity.isSystemService || identity.isBigDaddy { return .bypass }
-        guard !identity.isPlatformBinary,
-              !identity.signingIdentifier.hasPrefix("vip.bigdaddy."),
-              let rule = appRules.first(where: { $0.matches(identity) }) else { return .none }
+        guard !identity.isPlatformBinary, !identity.signingIdentifier.hasPrefix("vip.bigdaddy.") else { return .none }
+        guard let rule = appRules.first(where: { $0.matches(identity) }) else { return isLocalProxy ? .block : .none }
+        let allowed: AppNetworkVerdict = isLocalProxy ? .tunnel : .bypass
         switch rule.access {
         case .never: return .block
-        case .agreement: return isAllowed(planId: rule.weeklyPlanId, at: now) ? .bypass : .block
-        case .always: return .bypass
+        case .agreement: return isAllowed(planId: rule.weeklyPlanId, at: now ?? currentTime()) ? allowed : .block
+        case .always: return allowed
         }
     }
 
@@ -437,19 +520,22 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
     /// 约好的时间里才可以的网站 → 软件随时可以联网 → 随时可以的网站 → 名单之外的默认值。
     /// 网站「任何时候都不行」排在软件规则之前：家长明确说了不行的网站，不能因为某个软件
     /// 被设成随时可以联网就被绕过。
-    func blocks(hostname: String, identity: AppIdentity? = nil, at now: Date = Date()) -> Bool {
+    func blocks(hostname: String, identity: AppIdentity? = nil, isLocalProxy: Bool = false, at now: Date? = nil) -> Bool {
         guard enabled else { return false }
+        let now = now ?? currentTime()
         let candidate = DomainName.normalize(hostname)
         if alwaysBlockedMatcher.matches(candidate) { return true }
-        let app = appVerdict(for: identity, at: now)
+        let app = appVerdict(for: identity, isLocalProxy: isLocalProxy, at: now)
         if app == .block { return true }
         if entertainmentMatcher.matches(candidate) {
-            let matching = blockedDomains.first { rule in
-                rule.category == "ENTERTAINMENT" && DomainMatcher(rules: [rule]).matches(candidate)
-            }
+            // 几条规则都管得着时听最具体的那条：youtube.com 挂计划 A、music.youtube.com 挂计划 B，
+            // music.youtube.com 按 B。与 dashboard matchSite、iPhone WebsiteAccess.match 同一口径。
+            let matching = blockedDomains
+                .filter { $0.category == "ENTERTAINMENT" && DomainMatcher(rules: [$0]).matches(candidate) }
+                .max { DomainName.normalize($0.domain).count < DomainName.normalize($1.domain).count }
             return !isAllowed(planId: matching?.weeklyPlanId, at: now)
         }
-        if app == .bypass { return false }
+        if app == .bypass || app == .tunnel { return false }
         return mode == .allowSelected && !allowedMatcher.matches(candidate)
     }
 
@@ -520,20 +606,23 @@ enum WebFilterFlowDisposition {
         isLikelyQUIC: Bool,
         isManagementApp: Bool = false,
         identity: AppIdentity? = nil,
+        isLocalProxy: Bool = false,
         under policy: WebFilterPolicySnapshot,
-        at now: Date = Date()
+        at now: Date? = nil
     ) -> Bool {
         if let hostname {
             if policy.permitsManagementConnection(hostname: hostname, isManagementApp: isManagementApp) {
                 return false
             }
-            return policy.blocks(hostname: hostname, identity: identity, at: now)
+            return policy.blocks(hostname: hostname, identity: identity, isLocalProxy: isLocalProxy, at: now)
         }
         // 判不出主机名时，软件规则仍然能下结论：游戏的裸 IP / 自定义 UDP 连接正是靠这里管住的。
-        switch policy.appVerdict(for: identity, at: now) {
+        switch policy.appVerdict(for: identity, isLocalProxy: isLocalProxy, at: now) {
         case .block: return true
         // 软件放行仍须遵守已列出的网站限制；没有网站限制时保留其 QUIC 联网能力。
         case .bypass: return isLikelyQUIC && !policy.blockedDomains.isEmpty
+        // 翻墙通道连代理服务器的连接认不出网址、可能走 QUIC，经它出去的流量在进去之前已经查过
+        case .tunnel: return false
         case .none: break
         }
         // 判不出主机名的 QUIC。这些流多半是在策略还没启用时放行的（那期间我们不掐 QUIC，
