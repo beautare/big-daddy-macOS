@@ -51,6 +51,25 @@ final class ClockSkewRecoveryTests: XCTestCase {
         XCTAssertEqual(server.statuses, [401])
     }
 
+    /// 凭据已知失效时截图传不上去，不截也不传。
+    func testNoScreenshotWhileCredentialsAreInvalid() async throws {
+        let client = try await makeClient(serverAheadBy: 0)
+        client.config.screenshotEnabled = true
+        client.credentialsInvalid = true
+
+        let result = await client.captureAndSendScreenshot(reason: "scheduled")
+        XCTAssertEqual(result, .uploadFailed("device credentials invalid"))
+        XCTAssertEqual(server.statuses, [])
+    }
+
+    /// 失效期间每次心跳都要重新登记；只靠 10 分钟对账的话，家长点完修复要等很久。
+    func testKeepsReregisteringWhileCredentialsAreInvalid() async throws {
+        let client = try await makeClient(serverAheadBy: 0)
+        XCTAssertFalse(client.needsConfigSync)
+        client.credentialsInvalid = true
+        XCTAssertTrue(client.needsConfigSync)
+    }
+
     /// 时钟和凭据同时有问题：纠正一次时间就停，不能来回重发。
     func testWrongClockAndWrongCredentialsStopAfterOneRetry() async throws {
         let client = try await makeClient(serverAheadBy: 600, secret: "another-secret")

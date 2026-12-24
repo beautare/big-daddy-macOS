@@ -400,16 +400,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     /// 后端在 register 时报告本机 secret 与存档不一致（设备已绑定、拒绝换钥）。
-    /// 此状态下心跳/命令/截图上传全部验签失败、家长端显示离线，必须当面说清恢复路径。
+    /// 此状态下心跳/命令/截图上传全部验签失败，必须当面说清恢复路径。
     private func presentCredentialsAlertIfNeeded() {
         guard client.credentialsInvalid, !credentialsAlertShown else { return }
         credentialsAlertShown = true
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = Localization.string(zh: "设备凭据失效", en: "Device Credentials Invalid")
+        alert.messageText = Localization.string(zh: "这台 Mac 需要重新连接家长账号", en: "This Mac Needs to Reconnect to the Parent Account")
         alert.informativeText = Localization.string(
-            zh: "本机的设备密钥与服务器存档不一致（通常发生在重装或更换客户端构建之后），守护数据暂时无法上报，家长中心会显示设备离线。\n\n恢复方法：请家长在家长中心中点击「重新授权」按钮，设备将在 1 分钟内自动恢复。",
-            en: "This Mac's device key no longer matches the server record (usually after reinstalling or switching client builds). Guardian data cannot be reported and the Parent Center will show this device as offline.\n\nTo recover: tap the \"Re-authorize\" button in the Parent Center. The device will automatically recover within 1 minute."
+            zh: "本机的设备密钥与服务器存档不一致（通常发生在重装或更换 BigDaddy 之后），守护数据暂时无法上报。\n\n恢复方法：请家长打开家长中心或手机 App，点「修复电脑连接」，这台 Mac 联网时会在约 1 分钟内自动恢复。",
+            en: "This Mac's device key no longer matches the server record (usually after BigDaddy was reinstalled or replaced), so guardian data cannot be reported for now.\n\nTo recover: ask your parent to open the Parent Center or the phone app and choose \"Repair Connection\". This Mac recovers in about a minute while online."
         )
         alert.runModal()
     }
@@ -518,12 +518,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         menu.delegate = self
 
         // 凭据失效警示常驻菜单顶部：此状态下心跳/命令全部验签失败，设备在家长端
-        // 显示离线，必须引导解绑后重新绑定，而不是让守护无声失效
+        // 收不到任何新数据，必须引导家长修复连接，而不是让守护无声失效
         if client.credentialsInvalid {
             let credentialItem = NSMenuItem(
                 title: Localization.string(
-                    zh: "⚠️ 设备凭据需要重新授权：请家长在家长中心点击「重新授权」",
-                    en: "⚠️ Credentials need re-authorization: tap \"Re-authorize\" in the Parent Center"
+                    zh: "⚠️ 需要重新连接家长账号：请家长在家长中心点「修复电脑连接」",
+                    en: "⚠️ Reconnect needed: ask your parent to choose \"Repair Connection\" in the Parent Center"
                 ),
                 action: nil, keyEquivalent: ""
             )
@@ -2202,7 +2202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         scheduleIdleActivityMonitor()
 
         // 家长那边的变化靠心跳带回的同步令牌及时发现（见 syncAfterHeartbeat）；这里只是
-        // 低频对账：令牌比对漏掉什么、凭据失效后重新登记、补发队列滞留，都在这一轮追上。
+        // 低频对账：令牌比对漏掉什么、补发队列滞留，都在这一轮追上。
         configTimer?.invalidate()
         configTimer = scheduleCommonModeTimer(interval: 600, repeats: true) { [weak self] _ in
             Task { [weak self] in await self?.pollConfigForChildVisibility() }
@@ -2260,7 +2260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         }
     }
 
-    /// 每次心跳之后：令牌变了就拉配置，有待办命令就去取；顺带看一眼"连不上服务器"的
+    /// 每次心跳之后：令牌变了就拉配置，凭据失效就重新登记，有待办命令就去取；顺带看一眼"连不上服务器"的
     /// 提示要不要出现或收起——这件事只在跨过阈值那一刻需要重建菜单。
     private func syncAfterHeartbeat() async {
         if client.needsConfigSync {
@@ -2282,7 +2282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     /// 拉取配置并把变化落到界面上：截图开关、间隔、绑定状态、约定、凭据。由同步令牌变化、
-    /// 10 分钟对账和凭据失效三处触发。
+    /// 10 分钟对账和凭据失效（失效期间随每次心跳）三处触发。
     private func pollConfigForChildVisibility() async {
         // 补发的兜底触发点。前两个触发点是网络路径翻转和实时心跳成功，
         // 但两者都可能长时间不发生：路径一直 satisfied（强制门户/后端故障），而心跳如果

@@ -351,7 +351,9 @@ final class BigDaddyClient: @unchecked Sendable {
     /// 心跳带回的服务端同步令牌，与 config.syncToken 不同就该重拉配置。
     private(set) var remoteSyncToken: String?
 
+    /// 凭据失效时收不到新令牌，要一直重新登记，家长点完「修复电脑连接」才能马上恢复。
     var needsConfigSync: Bool {
+        if credentialsInvalid { return true }
         guard let remoteSyncToken else { return false }
         return remoteSyncToken != config.syncToken
     }
@@ -1247,7 +1249,8 @@ final class BigDaddyClient: @unchecked Sendable {
             recordRequestedDiscard(cutoffMs)
             return
         }
-        guard beginBackfill() else { return }
+        // 凭据失效时每一条都会被拒；恢复后第一次心跳成功会再触发补发
+        guard !credentialsInvalid, beginBackfill() else { return }
         defer { endBackfill() }
 
         let depth = PendingQueue.depth
@@ -2717,6 +2720,8 @@ final class BigDaddyClient: @unchecked Sendable {
             NSLog("BigDaddy: screenshot disabled, ignoring capture request (reason: \(reason)).")
             return .disabledOrUnbound
         }
+        // 凭据失效时上传必然 401，不白截一轮；恢复后下一轮照常。
+        guard !credentialsInvalid else { return .uploadFailed("device credentials invalid") }
         guard CGPreflightScreenCaptureAccess() else {
             CGRequestScreenCaptureAccess()
             // 手动测试（关于面板里点"测试截图"）时用户本来就正看着"关于"窗口，⚠️ 按钮
