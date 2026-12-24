@@ -476,6 +476,12 @@ struct WebFilterPolicySnapshot: Codable, Equatable {
         temporaryAllowedUntilEpochMillis.map { now.timeIntervalSince1970 * 1000 < Double($0) } ?? false
     }
 
+    /// 名单里有没有真能拦住的东西：网站黑名单，或设成不能随时联网的软件；"名单之外都打不开"本身就在拦。
+    /// 全空时 enabled 也什么都拦不住，不能对外说"正在限制"。
+    var restrictsAnything: Bool {
+        mode == .allowSelected || !blockedDomains.isEmpty || appRules.contains { $0.access != .always }
+    }
+
     func isAllowed(planId: String?, at now: Date) -> Bool {
         if let blockedUntil = weeklyPlansBlockedUntilEpochMillis,
            blockedUntil == -1 || now.timeIntervalSince1970 * 1000 < Double(blockedUntil) { return false }

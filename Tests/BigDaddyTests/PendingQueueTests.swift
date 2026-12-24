@@ -17,11 +17,13 @@ final class PendingQueueTests: XCTestCase {
             .appendingPathComponent("PendingQueueTests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         PendingQueue.testFileURLOverride = directory.appendingPathComponent("pending-heartbeats.jsonl")
+        PendingQueue.trustedNow = { Date() }
         PendingQueue.resetForTesting()
     }
 
     override func tearDownWithError() throws {
         PendingQueue.testFileURLOverride = nil
+        PendingQueue.trustedNow = { nil }
         PendingQueue.resetForTesting()
         try? FileManager.default.removeItem(at: directory)
         try super.tearDownWithError()
@@ -87,6 +89,17 @@ final class PendingQueueTests: XCTestCase {
 
         XCTAssertEqual(eventNames(PendingQueue.peekOldest(limit: 10)), ["FRESH"],
                        "重新读盘之后裁剪结果必须一致，不能因为镜像重建就把过期条目放回来")
+    }
+
+    /// 还没联上过服务端就不知道真实时间：断网时把系统时间往后拨，不能把积压的记录裁光。
+    func testNothingIsPrunedUntilTheRealTimeIsKnown() {
+        PendingQueue.trustedNow = { nil }
+        PendingQueue.enqueue(body(event: "OLD", reportedAt: Date(timeIntervalSinceNow: -25 * 60 * 60)))
+        PendingQueue.enqueue(body(event: "FRESH"))
+        XCTAssertEqual(eventNames(PendingQueue.peekOldest(limit: 10)), ["OLD", "FRESH"])
+
+        PendingQueue.trustedNow = { Date() }
+        XCTAssertEqual(eventNames(PendingQueue.peekOldest(limit: 10)), ["FRESH"], "知道真实时间后照常按 24 小时裁剪")
     }
 
     /// 回归测试：补发请求在途时队首 A 跨过 24 小时保留期被裁掉，确认 A 送达时

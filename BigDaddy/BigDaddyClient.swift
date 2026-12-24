@@ -315,7 +315,8 @@ final class BigDaddyClient: @unchecked Sendable {
     /// 收到后由 MessageCenter 去拉一次对话；通知本身不带任何内容。
     static let messagesChangedNotification = Notification.Name("BigDaddyMessagesChanged")
 
-    let baseURL = URL(string: Bundle.main.object(forInfoDictionaryKey: "BigDaddyAPIBaseURL") as? String ?? "http://localhost:8009/api/v1")!
+    static let configuredBaseURL = URL(string: Bundle.main.object(forInfoDictionaryKey: "BigDaddyAPIBaseURL") as? String ?? "http://localhost:8009/api/v1")!
+    let baseURL: URL
     /// 家长家长中心地址：正式 .app 由打包脚本写入 Info.plist（BigDaddyDashboardBaseURL），
     /// 裸二进制（swift run / Xcode 直接运行）退回本地 dashboard 开发端口。
     let dashboardBaseURL = URL(string: Bundle.main.object(forInfoDictionaryKey: "BigDaddyDashboardBaseURL") as? String ?? "http://localhost:4000")!
@@ -381,8 +382,10 @@ final class BigDaddyClient: @unchecked Sendable {
 
     /// identity 可注入：单元测试传一个固定值，就不会去读写本机真实的
     /// ~/Library/Application Support/BigDaddy/device-secret，也不会调 ioreg 取硬件 UUID。
-    init(identity: DeviceIdentity = IdentityStore.load()) {
+    /// baseURL 同理：测试指向本机的假服务端。
+    init(identity: DeviceIdentity = IdentityStore.load(), baseURL: URL = BigDaddyClient.configuredBaseURL) {
         self.identity = identity
+        self.baseURL = baseURL
         var restored = ConfigStore.load() ?? ClientConfig()
         // 磁盘上存下来的（完整 ClientConfig 里那份）timeSession 一律作废。
         //
@@ -429,6 +432,9 @@ final class BigDaddyClient: @unchecked Sendable {
 
         self.config = restored
         BigDaddyClient.lastSharedInstance = self
+        PendingQueue.trustedNow = { [weak self] in
+            self?.trustedTimeReference.map { TrustedClock.now(reference: $0) }
+        }
     }
 
     var configFilePath: String {
@@ -483,8 +489,22 @@ final class BigDaddyClient: @unchecked Sendable {
         // 取两者较小值：睡眠/锁屏期间累积的"无输入"时长不该在唤醒后立刻算成空闲，
         // 但唤醒后如果确实一直没人动，过了 idleThresholdSeconds 依然会正常转入空闲。
         let sinceFloor = Date().timeIntervalSince(activityFloor)
-        let idleSeconds = min(sinceLastInput, sinceFloor)
-        return idleSeconds > Double(config.idleThresholdSeconds)
+        return Self.isIdle(secondsWithoutInput: min(sinceLastInput, sinceFloor),
+                           threshold: config.idleThresholdSeconds,
+                           displaySleepPrevented: displaySleepAssertion()?.prevented,
+                           audioActive: systemAudioActive())
+    }
+
+    /// 几分钟没碰键鼠不等于人走了：全屏看视频就是这样，而空闲会让定时截图和使用时长一起停掉。
+    /// 所以"有程序在阻止息屏，同时系统正在出声"时仍算在用。两条缺一不可：只看阻止息屏会被
+    /// caffeinate 这类保持唤醒的工具骗过，只看出声会把放着音乐走开也算成在用。
+    ///
+    /// 两个信号只在本机用来判断空闲，不随心跳上报；没到空闲阈值时根本不读。
+    static func isIdle(secondsWithoutInput: Double, threshold: Int,
+                       displaySleepPrevented: @autoclosure () -> Bool?,
+                       audioActive: @autoclosure () -> Bool?) -> Bool {
+        guard secondsWithoutInput > Double(threshold) else { return false }
+        return !(displaySleepPrevented() == true && audioActive() == true)
     }
 
     func prepareRuntime() {
@@ -498,7 +518,7 @@ final class BigDaddyClient: @unchecked Sendable {
             previousCrashAt = Date(timeIntervalSince1970: timestamp)
             previousCrashLock.unlock()
         }
-        Self.touchRuntimeLock()
+        touchRuntimeLock()
         startActivitySwitchTracking()
     }
 
@@ -654,8 +674,7 @@ final class BigDaddyClient: @unchecked Sendable {
             // 已绑定：后端配置是权威策略，完整应用并持久化
             config = remote
             ConfigStore.save(config)
-            // 这里只让慢速补发停下，不动队列：配置响应不带服务端时钟，清理要用心跳响应测出的
-            // 时钟偏差（见 serverClockOffsetMillis）。心跳响应同样带着水位线，下一拍就会处理。
+            // 这里只让慢速补发停下，不动队列：心跳响应同样带着水位线，下一拍就会处理。
             if let cutoffMs = remote.backfillDiscardBeforeEpochMillis,
                BackfillCancelState.needsHandling(cutoffMs) {
                 recordRequestedDiscard(cutoffMs)
@@ -912,14 +931,14 @@ final class BigDaddyClient: @unchecked Sendable {
         // 墓碑刷成"此刻仍然在线"。放在函数最前面（第一个 await 之前）是刻意的：正常退出/
         // 强杀路径会在发完这条心跳后退休墓碑，刷新必须发生在退休之前，不能被下面那些
         // 可能很慢的采集调用推到退休之后（真会推过去时由退休标记兜底，见 touchRuntimeLock）。
-        Self.touchRuntimeLock()
+        touchRuntimeLock()
         // 凭据已知失效（register() 报过 credentialsValid=false）时，签名请求注定会被
         // BigDaddyDeviceAuthService 拒绝——不再徒劳重试，等下一轮 register() 恢复。
         guard !credentialsInvalid else { return false }
         let version = AppVersion.current
         let activeApp = Self.currentActiveAppName()
         // 固定事件发生时间；慢采集或网络重试不能把旧事件排到后来的锁屏/睡眠之后。
-        let occurredAt = Date()
+        let occurredAt = trustedNow
         let windowTitle: String
         let activeUrl: String
         if !isPing && event.needsActivityDetails {
@@ -1094,14 +1113,11 @@ final class BigDaddyClient: @unchecked Sendable {
     private var cancelHandlingRunning = false
     /// 服务端下发、等待执行的补传跳过水位线（Epoch 毫秒）。非空时慢速补发循环立即中断让路。
     private var requestedDiscardEpochMillis: Int64?
-    /// 服务端时钟减本机时钟（毫秒），由最近一次成功心跳的 serverEpochMillis 测得。
-    /// 水位线是服务端时刻，队列里的 reportedAt 是本机时刻：本机时钟慢 X 分钟时，不换算的话
-    /// 家长点击之后 X 分钟内产生的常规记录也会被当成"点击前"删掉。
-    private var serverClockOffsetMillis: Int64 = 0
     private var timeReference: TrustedTimeReference?
     /// 被服务端限流后，不早于这个时刻再发补发请求。实时心跳撞到 429 时也会写这个值，
     /// 让补发一起退避——实时上报的优先级高于补发历史，不能让补发把当下的心跳挤掉。
-    private var rateLimitedUntil: Date?
+    /// 记的是 systemUptime：退避只关心过了多久，中途校正时间不该把它拉长或缩短。
+    private var rateLimitedUntil: TimeInterval?
 
     /// 两条补发之间的间隔。约合 15 次/分钟，与后端给每台设备的 60 次/分钟额度之间
     /// 刻意留出大片余量：同一分钟里还要容纳 1 次周期心跳和最多约 20 次 APP_SWITCH
@@ -1154,12 +1170,10 @@ final class BigDaddyClient: @unchecked Sendable {
     }
 
     private func noteServerClock(_ serverEpochMillis: Int64?) {
-        guard let serverEpochMillis else { return }
-        let localMillis = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let serverEpochMillis,
+              let reference = TrustedClock.reference(serverEpochMillis: serverEpochMillis) else { return }
         backfillLock.lock()
-        serverClockOffsetMillis = serverEpochMillis - localMillis
-        let reference = TrustedClock.reference(serverEpochMillis: serverEpochMillis)
-        let replaced = reference.map { $0.supersedes(timeReference) } ?? false
+        let replaced = reference.supersedes(timeReference)
         if replaced { timeReference = reference }
         backfillLock.unlock()
         // 网站过滤按这个参照判定"现在"（见 TrustedTimeReference）。一次开机通常只换一次，
@@ -1171,20 +1185,17 @@ final class BigDaddyClient: @unchecked Sendable {
         }
     }
 
-    /// 最近一次心跳测得的可信时间参照，网站过滤和菜单里的每周计划状态用它判定"现在"
+    /// 最近一次测得的可信时间参照，网站过滤和菜单里的每周计划状态用它判定"现在"
     var trustedTimeReference: TrustedTimeReference? {
         backfillLock.lock()
         defer { backfillLock.unlock() }
         return timeReference
     }
 
-    /// 把服务端水位线换算成本机时钟下的时刻，再与队列里的 reportedAt 比较。
-    private func localCutoffDate(_ cutoffEpochMillis: Int64) -> Date {
-        backfillLock.lock()
-        let offset = serverClockOffsetMillis
-        backfillLock.unlock()
-        return Date(timeIntervalSince1970: Double(cutoffEpochMillis - offset) / 1000.0)
-    }
+    /// 上报链路的"现在"：签名和事件时刻都用它，不用墙钟。系统时间一旦偏离真实时间
+    /// 超过 5 分钟，服务端会拒掉所有签名请求——孩子拨一下系统时间就能断掉全部上报。
+    /// 本次运行还没联上过服务端时只能先用墙钟，偏了的话由第一个 401 响应纠正（见 send）。
+    var trustedNow: Date { TrustedClock.now(reference: trustedTimeReference) }
 
     private func clearRequestedDiscard(upTo cutoffMs: Int64) {
         backfillLock.lock()
@@ -1254,9 +1265,9 @@ final class BigDaddyClient: @unchecked Sendable {
 
             // 退避窗口内先睡够，再取队首——睡醒之后队列可能已经被实时心跳追加了新条目，
             // 但队首（最老的那条）不会变，取的顺序依然是从旧到新。
-            if let until = rateLimitedUntil, until > Date() {
-                let seconds = until.timeIntervalSinceNow
-                if await sleepInterruptibly(seconds: max(0, seconds)) { return }
+            if let until = rateLimitedUntil {
+                let seconds = until - ProcessInfo.processInfo.systemUptime
+                if seconds > 0, await sleepInterruptibly(seconds: seconds) { return }
             }
 
             if hasPendingDiscardRequest() { return }
@@ -1379,7 +1390,8 @@ final class BigDaddyClient: @unchecked Sendable {
             guard await sendBackfillCancelAck(cutoffEpochMillis: staleCutoff) else { return }
         }
 
-        let cutoffDate = localCutoffDate(cutoffEpochMillis)
+        // 水位线是服务端时刻，队列里的 reportedAt 出自 trustedNow，两者同一条时间轴，直接可比
+        let cutoffDate = Date(timeIntervalSince1970: Double(cutoffEpochMillis) / 1000)
         if BackfillCancelState.pendingAckPayload(for: cutoffEpochMillis) == nil {
             guard let result = PendingQueue.discardRoutineEntries(onOrBefore: cutoffDate) else {
                 NSLog("BigDaddy: backfill cancel could not persist queue trim; will retry on next heartbeat")
@@ -1443,7 +1455,7 @@ final class BigDaddyClient: @unchecked Sendable {
     /// （限流桶是整分钟一次性补满的，等满一分钟一定拿得到令牌）。
     private func noteRateLimited(retryAfter: Int?) {
         let seconds = TimeInterval(retryAfter ?? 60)
-        let until = Date().addingTimeInterval(seconds)
+        let until = ProcessInfo.processInfo.systemUptime + seconds
         if let current = rateLimitedUntil, current > until { return }
         rateLimitedUntil = until
     }
@@ -1603,6 +1615,15 @@ final class BigDaddyClient: @unchecked Sendable {
         }
         NSLog("BigDaddy: Screenshot blockwise max diff = \(maxDiff) (display \(displayID))")
         return maxDiff < 18
+    }
+
+    /// 上传失败后清掉这几块屏的画面记录。两个相似判断一比较就记下新画面，而这一轮家长并没有
+    /// 收到；不清掉的话，画面没再变化时下一轮会被当成"和上次一样"跳过，这张图就再也不会补传。
+    func forgetLastImages(displayIDs: [CGDirectDisplayID]) {
+        for displayID in displayIDs {
+            lastImagePixelsByDisplay[displayID] = nil
+            lastBlockPixelsByDisplay[displayID] = nil
+        }
     }
 
     /// 获取当前前台应用名称。
@@ -2418,36 +2439,14 @@ final class BigDaddyClient: @unchecked Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        request.setValue(identity.fingerprint, forHTTPHeaderField: "X-Device-Fingerprint")
-        
-        let timestamp = String(Int(Date().timeIntervalSince1970))
-        let nonce = UUID().uuidString
-        let pathWithQuery = url.path + (url.query.map { "?\($0)" } ?? "")
         // 图片字节也要进签名：multipart 正文整体不参与规范串，所以单独对"各张图片按顺序
         // 拼接"算一个 SHA-256，放进请求头并顶替规范串里的正文哈希。服务端先按它验签，
         // 再核对它与实际收到的图片一致。**要求后端已支持这个请求头**——旧后端会按空正文
         // 哈希验签，结果是 401。
         let contentHash = Self.screenshotContentHash(images: images)
         request.setValue(contentHash, forHTTPHeaderField: "X-Device-Content-SHA256")
-        let canonical = "\(method)\n\(pathWithQuery)\n\(contentHash)\n\(timestamp)\n\(nonce)"
-        
-        let key = SymmetricKey(data: identity.secretHash.data(using: .utf8)!)
-        let signature = HMAC<SHA256>.authenticationCode(for: canonical.data(using: .utf8)!, using: key).data.base64URLEncodedString()
-        
-        request.setValue(timestamp, forHTTPHeaderField: "X-Device-Timestamp")
-        request.setValue(nonce, forHTTPHeaderField: "X-Device-Nonce")
-        request.setValue(signature, forHTTPHeaderField: "X-Device-Signature")
-        
         request.httpBody = Self.multipartBody(boundary: boundary, images: images)
-
-        let (data, response) = try await Self.uploadSession.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            let envelope = try? JSONDecoder.bigDaddy.decode(ApiEnvelope.self, from: data)
-            let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
-            throw BigDaddyAPIError(
-                statusCode: http.statusCode, serverMessage: envelope?.message, retryAfterSeconds: retryAfter)
-        }
-        return data
+        return try await send(request, signingContentHash: contentHash, via: Self.uploadSession)
     }
 
     /// 截图实际发生时广播，供 UI 层给孩子端即时可见提示
@@ -2842,7 +2841,7 @@ final class BigDaddyClient: @unchecked Sendable {
                                                            backgroundApps: backgroundApps,
                                                            reason: reason)
             // 成功发送后更新截图时间
-            lastScreenshotAt = Date()
+            lastScreenshotAt = trustedNow
             // 知情透明：把本次截图动作写入本机可查看/可导出的守护记录
             AuditLog.record("SCREENSHOT_SENT reason=\(reason) screens=\(payload.count) app=\(activeApp) window=\(windowTitle)")
             // 后端会明确告知是否真的转发成功（而不是只确认"收到了文件"），
@@ -2883,11 +2882,13 @@ final class BigDaddyClient: @unchecked Sendable {
             } else {
                 return .sent(screenCount: deliveredScreens)
             }
-        } catch let error as BigDaddyAPIError where error.isAuthFailure {
-            NSLog("BigDaddy: Screenshot upload rejected (401): \(error.errorDescription ?? "")")
-            markCredentialsInvalid()
-            return .uploadFailed("401 Unauthorized")
         } catch {
+            forgetLastImages(displayIDs: captures.filter { includedOriginalIndices.contains($0.index) }.map(\.displayID))
+            if let apiError = error as? BigDaddyAPIError, apiError.isAuthFailure {
+                NSLog("BigDaddy: Screenshot upload rejected (401): \(apiError.errorDescription ?? "")")
+                markCredentialsInvalid()
+                return .uploadFailed("401 Unauthorized")
+            }
             NSLog("BigDaddy: Screenshot upload failed: \(error.localizedDescription)")
             return .uploadFailed(error.localizedDescription)
         }
@@ -3011,7 +3012,7 @@ final class BigDaddyClient: @unchecked Sendable {
         let body: [String: Any] = [
             "status": status,
             "message": message,
-            "completedAt": BigDaddyDateFormatter.iso8601.string(from: Date())
+            "completedAt": BigDaddyDateFormatter.iso8601.string(from: trustedNow)
         ]
         _ = try? await request(path: "/bigdaddy/client/commands/\(commandId)/ack", method: "POST", body: body, signed: true)
     }
@@ -3029,25 +3030,50 @@ final class BigDaddyClient: @unchecked Sendable {
             bodyData = try JSONSerialization.data(withJSONObject: body)
             request.httpBody = bodyData
         }
-        request.setValue(identity.fingerprint, forHTTPHeaderField: "X-Device-Fingerprint")
-        if signed {
-            let timestamp = String(Int(Date().timeIntervalSince1970))
-            let nonce = UUID().uuidString
-            let canonical = "\(method)\n\(url.path)\(url.query.map { "?\($0)" } ?? "")\n\(SHA256.hash(data: bodyData).hex)\n\(timestamp)\n\(nonce)"
-            let key = SymmetricKey(data: identity.secretHash.data(using: .utf8)!)
-            let signature = HMAC<SHA256>.authenticationCode(for: canonical.data(using: .utf8)!, using: key).data.base64URLEncodedString()
-            request.setValue(timestamp, forHTTPHeaderField: "X-Device-Timestamp")
-            request.setValue(nonce, forHTTPHeaderField: "X-Device-Nonce")
-            request.setValue(signature, forHTTPHeaderField: "X-Device-Signature")
-        }
-        let (data, response) = try await Self.apiSession.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+        return try await send(request, signingContentHash: signed ? SHA256.hash(data: bodyData).hex : nil, via: Self.apiSession)
+    }
+
+    /// 发出请求，非 2xx 一律抛 BigDaddyAPIError。signingContentHash 非空表示要带设备签名，
+    /// 它就是规范串里的正文哈希。
+    ///
+    /// 签名请求收到 401 时先看是不是本机时间不对：服务端的时刻就在响应的 Date 头里，与签名时
+    /// 用的时刻差得多，就记下它当参照、重新签名再发一次。不这样做的话，系统时间被拨开的 Mac
+    /// 一开机就被当成"设备凭据失效"，而重新授权根本解决不了。只重发一次：时间对了仍是 401，
+    /// 那就真是凭据问题。
+    private func send(_ unsigned: URLRequest, signingContentHash: String?, via session: URLSession) async throws -> Data {
+        var clockCorrected = false
+        while true {
+            var request = unsigned
+            request.setValue(identity.fingerprint, forHTTPHeaderField: "X-Device-Fingerprint")
+            let sentAt = trustedNow
+            if let signingContentHash { sign(&request, contentHash: signingContentHash, at: sentAt) }
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) else { return data }
+            if http.statusCode == 401, signingContentHash != nil, !clockCorrected,
+               let serverNow = http.value(forHTTPHeaderField: "Date").flatMap({ BigDaddyDateParser.httpDate.date(from: $0) }),
+               abs(serverNow.timeIntervalSince(sentAt)) > TrustedTimeReference.replacementTolerance {
+                noteServerClock(Int64(serverNow.timeIntervalSince1970 * 1000))
+                clockCorrected = true
+                continue
+            }
             let envelope = try? JSONDecoder.bigDaddy.decode(ApiEnvelope.self, from: data)
             let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
             throw BigDaddyAPIError(
                 statusCode: http.statusCode, serverMessage: envelope?.message, retryAfterSeconds: retryAfter)
         }
-        return data
+    }
+
+    private func sign(_ request: inout URLRequest, contentHash: String, at time: Date) {
+        let url = request.url!
+        let timestamp = String(Int(time.timeIntervalSince1970))
+        let nonce = UUID().uuidString
+        let pathWithQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+        let canonical = "\(request.httpMethod!)\n\(pathWithQuery)\n\(contentHash)\n\(timestamp)\n\(nonce)"
+        let key = SymmetricKey(data: identity.secretHash.data(using: .utf8)!)
+        let signature = HMAC<SHA256>.authenticationCode(for: canonical.data(using: .utf8)!, using: key).data.base64URLEncodedString()
+        request.setValue(timestamp, forHTTPHeaderField: "X-Device-Timestamp")
+        request.setValue(nonce, forHTTPHeaderField: "X-Device-Nonce")
+        request.setValue(signature, forHTTPHeaderField: "X-Device-Signature")
     }
 
     /// 本机浏览器直达的 dashboard 绑定页：带上指纹与当前绑定码，/bind 页会自动预填，
@@ -3117,30 +3143,30 @@ final class BigDaddyClient: @unchecked Sendable {
     /// 与心跳节奏解耦：空闲态心跳间隔长达 15 分钟，若只靠心跳刷新，被强杀时"最后确认在线"
     /// 的误差最长可能是 15 分钟；独立定时器把这个误差压到 30 秒左右，代价只是一次几十字节
     /// 的本地文件写入，不发任何网络请求。
-    private static func touchRuntimeLock() {
-        runtimeLockGuard.lock()
-        defer { runtimeLockGuard.unlock() }
-        guard !runtimeLockRetired else { return }
-        let lock = lockFileURL
-        if !runtimeLockDirectoryEnsured {
+    private func touchRuntimeLock() {
+        Self.runtimeLockGuard.lock()
+        defer { Self.runtimeLockGuard.unlock() }
+        guard !Self.runtimeLockRetired else { return }
+        let lock = Self.lockFileURL
+        if !Self.runtimeLockDirectoryEnsured {
             try? FileManager.default.createDirectory(
                 at: lock.deletingLastPathComponent(), withIntermediateDirectories: true)
-            runtimeLockDirectoryEnsured = true
+            Self.runtimeLockDirectoryEnsured = true
         }
         do {
-            try "\(Date().timeIntervalSince1970)".data(using: .utf8)?.write(to: lock)
+            try "\(trustedNow.timeIntervalSince1970)".data(using: .utf8)?.write(to: lock)
         } catch {
             // 写失败最可能的原因就是目录被人删了（清理工具、手动删 Application Support）。
             // 忘掉"目录已存在"这个记忆，下次调用会重新建——原实现每次都 createDirectory，
             // 自愈是它顺带具备的性质，缓存之后必须显式补回来，否则墓碑会永久停止刷新。
-            runtimeLockDirectoryEnsured = false
+            Self.runtimeLockDirectoryEnsured = false
         }
     }
 
     /// 供 AppDelegate 里独立的墓碑刷新定时器调用（每 30 秒一次），把"最后确认在线"的
     /// 误差从心跳间隔（空闲态最长 15 分钟）压到这个定时器自己的周期。是 touchRuntimeLock
     /// 唯一的非 private 入口——心跳节奏之外还需要刷新墓碑的场景只有这一个。
-    static func refreshTombstone() {
+    func refreshTombstone() {
         touchRuntimeLock()
     }
 

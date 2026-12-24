@@ -73,6 +73,14 @@ enum BigDaddyDateFormatter {
 }
 
 enum BigDaddyDateParser {
+    /// HTTP 响应的 Date 头，形如 "Thu, 24 Dec 2026 06:09:30 GMT"
+    static let httpDate: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter
+    }()
     private static let iso8601Fractional: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

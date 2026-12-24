@@ -22,6 +22,9 @@ enum PendingQueue {
     /// 否则会拿着上一个文件的镜像去回答新文件的问题。
     static var testFileURLOverride: URL?
 
+    /// 按时长裁剪用的"现在"，由 BigDaddyClient 接上可信时钟；nil = 本次运行还没联上过服务端。
+    static var trustedNow: () -> Date? = { nil }
+
     static var queueFileURL: URL {
         if let testFileURLOverride { return testFileURLOverride }
         return FileManager.default.homeDirectoryForCurrentUser
@@ -391,14 +394,17 @@ enum PendingQueue {
     /// 裁剪只比较 Date，不碰磁盘也不解析任何 JSON。
     ///
     /// 跟原来一样，裁剪只发生在内存里：磁盘上的过期条目要等下一次 persist() 才真正消失。
+    ///
+    /// 还不知道真实时间时一条都不裁（条数上限仍然管用）：拿墙钟裁的话，断网时把系统时间
+    /// 往后拨一天，积压的记录就全没了。
     private static func currentEntries() -> [Entry] {
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        let pruned = (cache ?? loadFromDisk()).filter { entry in
-            guard let reportedAt = entry.reportedAt else { return true }
-            return reportedAt > cutoff
+        var entries = cache ?? loadFromDisk()
+        if let now = trustedNow() {
+            let cutoff = now.addingTimeInterval(-maxAge)
+            entries.removeAll { $0.reportedAt.map { $0 <= cutoff } ?? false }
         }
-        cache = pruned
-        return pruned
+        cache = entries
+        return entries
     }
 
     /// 调用方必须已持有 lock。整份读盘并把每行的 reportedAt 解析出来——**每行只在这里

@@ -625,7 +625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if client.config.bound && !plans.isEmpty {
             let submenu = NSMenu()
             // 与过滤扩展同一个"现在"（见 TrustedClock），改系统时间不会让菜单显示成开放中
-            let now = TrustedClock.now(reference: client.trustedTimeReference)
+            let now = client.trustedNow
             let nowMillis = Int64(now.timeIntervalSince1970 * 1000)
             let blocked = filter.weeklyPlansBlockedUntilEpochMillis.map { $0 == -1 || nowMillis < $0 } ?? false
             // 时间约定进行中，挂在计划上的网站和软件此刻都能用，不能再说"等待开放时段"
@@ -1702,7 +1702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let isRestricted = webFilterController.isRestrictingWebAccess && webFilterAttention == .none
         let desc: String
         if isRestricted {
-            let restrictedDesc = Localization.string(zh: "网站访问受限", en: "website access restricted")
+            let restrictedDesc = Localization.string(zh: "联网受限", en: "internet access restricted")
             desc = baseDesc + " · " + restrictedDesc
         } else {
             desc = baseDesc
@@ -2211,8 +2211,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         // 墓碑刷新独立于心跳节奏，见 tombstoneRefreshTimer 声明处注释。纯本地文件写入，
         // 不发网络请求，30 秒一次的开销可以忽略。
         tombstoneRefreshTimer?.invalidate()
-        tombstoneRefreshTimer = scheduleCommonModeTimer(interval: 30, repeats: true) { _ in
-            BigDaddyClient.refreshTombstone()
+        tombstoneRefreshTimer = scheduleCommonModeTimer(interval: 30, repeats: true) { [client] _ in
+            client.refreshTombstone()
         }
     }
 

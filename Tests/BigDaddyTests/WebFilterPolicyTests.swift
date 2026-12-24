@@ -266,6 +266,15 @@ final class WebFilterPolicyTests: XCTestCase {
         XCTAssertFalse(policy.blocks(hostname: "store.steampowered.com", identity: meeting, at: now))
     }
 
+    /// 菜单栏"受限"徽章的判据：只设了软件规则也是在限制；全空、或软件都随时可以联网则不是
+    func testRestrictsAnythingCountsAppRulesNotOnlyWebsites() {
+        XCTAssertTrue(makeAppPolicy(apps: [appRule("com.valvesoftware.steam", "MXGJJ98X76", .never)]).restrictsAnything)
+        XCTAssertTrue(makeAppPolicy(apps: [appRule("com.valvesoftware.steam", "MXGJJ98X76", .agreement)]).restrictsAnything)
+        XCTAssertFalse(makeAppPolicy(apps: [appRule("com.tencent.meeting", "88L2Q4487U", .always)]).restrictsAnything)
+        XCTAssertFalse(makeAppPolicy(apps: []).restrictsAnything)
+        XCTAssertTrue(makeAppPolicy(mode: .allowSelected, apps: []).restrictsAnything)
+    }
+
     func testPrefixMatchStopsAtIdentifierBoundaryAndRequiresSameTeam() {
         let policy = makeAppPolicy(apps: [appRule("com.valvesoftware.steam", "MXGJJ98X76", .never)])
 

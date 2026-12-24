@@ -82,6 +82,26 @@ final class ScreenshotBlockwiseDedupTests: XCTestCase {
                       "完全相同的画面必须判为相似，否则去重形同虚设、每一轮都上传")
     }
 
+    /// 上传失败的那一轮家长没有收到图：画面没再变化时，下一轮也必须重新上传，而不是当成"和上次一样"跳过。
+    /// 没参与这次上传的屏不受影响，仍和自己的上一帧比。
+    func testFailedUploadMakesTheSameFrameCountAsChangedAgain() {
+        let client = makeClient()
+        let frame = image(background: 0.5, cornerRatio: 0, cornerGray: 0)
+        for displayID in [CGDirectDisplayID(1), 2] {
+            _ = client.isImageSimilarToLast(cgImage: frame, displayID: displayID)
+            _ = client.isImageSimilarToLastBlockwise(cgImage: frame, displayID: displayID)
+        }
+
+        client.forgetLastImages(displayIDs: [1])
+
+        XCTAssertFalse(client.isImageSimilarToLast(cgImage: frame, displayID: 1))
+        XCTAssertFalse(client.isImageSimilarToLastBlockwise(cgImage: frame, displayID: 1))
+        XCTAssertTrue(client.isImageSimilarToLast(cgImage: frame, displayID: 2))
+        XCTAssertTrue(client.isImageSimilarToLastBlockwise(cgImage: frame, displayID: 2))
+        // 补传成功后恢复正常去重，不会每一轮都重复上传
+        XCTAssertTrue(client.isImageSimilarToLastBlockwise(cgImage: frame, displayID: 1))
+    }
+
     /// 多屏下每块屏必须和**自己的**上一帧比。共用一个槽位时，主屏静止 + 副屏播视频
     /// 会让两屏轮流覆盖同一份指纹，比较的永远是"这块屏 vs 另一块屏"，去重彻底失效。
     func testEachDisplayIsComparedAgainstItsOwnPreviousFrame() {
