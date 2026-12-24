@@ -29,14 +29,14 @@ final class ClockSkewRecoveryTests: XCTestCase {
             let client = try await makeClient(serverAheadBy: skew)
 
             let first = await client.verifyExitPassword("123456")
-            XCTAssertTrue(first, "时钟差 \(skew) 秒")
+            XCTAssertEqual(first, .approved, "时钟差 \(skew) 秒")
             XCTAssertFalse(client.credentialsInvalid, "时间不对不是凭据失效")
             XCTAssertEqual(server.statuses, [401, 200], "纠正时间后只重发一次")
             XCTAssertEqual(client.trustedNow.timeIntervalSinceNow, skew, accuracy: 3)
 
             // 有了参照，后面的请求一次就过
             let second = await client.verifyExitPassword("123456")
-            XCTAssertTrue(second)
+            XCTAssertEqual(second, .approved)
             XCTAssertEqual(server.statuses, [401, 200, 200])
             server.stop()
         }
@@ -46,7 +46,7 @@ final class ClockSkewRecoveryTests: XCTestCase {
         let client = try await makeClient(serverAheadBy: 0, secret: "another-secret")
 
         let ok = await client.verifyExitPassword("123456")
-        XCTAssertFalse(ok)
+        XCTAssertEqual(ok, .disconnected)
         XCTAssertTrue(client.credentialsInvalid)
         XCTAssertEqual(server.statuses, [401])
     }
@@ -75,7 +75,7 @@ final class ClockSkewRecoveryTests: XCTestCase {
         let client = try await makeClient(serverAheadBy: 600, secret: "another-secret")
 
         let ok = await client.verifyExitPassword("123456")
-        XCTAssertFalse(ok)
+        XCTAssertEqual(ok, .disconnected)
         XCTAssertTrue(client.credentialsInvalid)
         XCTAssertEqual(server.statuses, [401, 401])
     }

@@ -59,7 +59,7 @@ final class BindTokenMailbox: @unchecked Sendable {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSMenuDelegate, NSWindowDelegate, SPUUpdaterDelegate, NSUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, SPUUpdaterDelegate, NSUserNotificationCenterDelegate {
     private var statusItem: NSStatusItem?
     private let client = BigDaddyClient()
     private let webFilterController = WebFilterController()
@@ -116,11 +116,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     private var bindTokenRefreshing = false
     /// 刷新结果信箱：后台任务写入、倒计时 tick 在主线程取走（见 bindCountdownTick）
     private let bindTokenMailbox = BindTokenMailbox()
-    private var exitDigitFields: [NSTextField] = []
-    /// 与 exitDigitFields 一一对应，记录每格"最后一次合法数字输入"，用于在用户
-    /// 输入非数字字符时把格子还原回原值（见 controlTextDidChange）。
-    private var exitDigitPreviousValues: [String] = []
-    private var exitCountdownLabel: NSTextField?
     /// 必须持有引用，否则 DispatchSourceSignal 会被提前释放、信号监听失效
     private var signalSources: [DispatchSourceSignal] = []
     /// 凭据失效弹窗每次运行只弹一次（register 会在扫码绑定等多处重复调用），菜单警示项常驻
@@ -1612,7 +1607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     await self.client.sendHeartbeat(event: .start)
                     await MainActor.run {
                         guard !Task.isCancelled else { return }
-                        self.completeInteractiveBind()
+                        self.completeInteractiveBind(inBackground: true)
                     }
                     return
                 }
@@ -2697,6 +2692,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                 self.countdownTimer?.invalidate()
                 self.countdownTimer = nil
 
+                if self.client.config.bound {
+                    Task {
+                        await self.client.sendHeartbeat(event: .start)
+                        self.completeInteractiveBind()
+                    }
+                    return
+                }
+
                 if response == .alertFirstButtonReturn {
                     // 在本机默认浏览器打开 dashboard 绑定页（带指纹与当前绑定码，页面
                     // 自动预填），家长在孩子电脑上登录确认即可，不需要两台电脑来回跑。
@@ -2843,6 +2846,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     /// 绑定弹窗的每秒 tick（selector 形式，modal 期间照常触发，见 showDeviceBindCode 注释）。
     /// 归零后静默获取新绑定码并复位倒计时。
     @objc private func bindCountdownTick() {
+        // 家长已经在别处输完码：绑定码没用了，自己收起，不用孩子再来点「关闭」
+        if client.config.bound {
+            NSApp.stopModal(withCode: .abort)
+            NSApp.postEvent(.modalWakeUp, atStart: false)
+            return
+        }
+        if countdownSeconds % 3 == 0 {
+            Task.detached { [client] in _ = await client.refreshConfig() }
+        }
         // 先取刷新结果信箱：后台网络任务把新绑定码放进来，由 tick 在主线程应用到界面
         if let refreshed = bindTokenMailbox.take() {
             bindTokenRefreshing = false
@@ -2895,79 +2907,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         // 会在毫无权限提示的情况下直接完成绑定，后续截图静默失败。两条绑定路径都要检查。
         guard checkAndRequestPermissions() else { return }
 
-        let alert = NSAlert()
-        alert.messageText = Localization.string(
-            zh: "输入家长提供的绑定码",
-            en: "Enter the bind code from parent"
-        )
-        alert.informativeText = Localization.string(
-            zh: "请在家长中心获取 6 位绑定码",
-            en: "Get the 6-digit bind code from the Parent Center"
-        )
-        applyShieldIcon(to: alert)
+        // 提前取消可能仍在运行的快轮询，避免 bindWithCode 刚在服务端落库后，
+        // 两条路径在 refreshConfig/sendHeartbeat 窗口期内并发触发两次绑定成功弹窗。
+        bindDetectionTask?.cancel()
+        bindDetectionTask = nil
 
-
-        let inputField = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 28))
-        inputField.placeholderString = "000000"
-        inputField.alignment = .center
-        inputField.font = NSFont.monospacedSystemFont(ofSize: 18, weight: .bold)
-        alert.accessoryView = inputField
-
-        alert.addButton(withTitle: Localization.string(zh: "确认绑定", en: "Confirm Bind"))
-        alert.addButton(withTitle: Localization.string(zh: "取消", en: "Cancel"))
-
-        // 打开即可直接输入，不用先手动点一下输入框。同 quitWithPassword 里的说明：
-        // initialFirstResponder 会被 NSAlert 自己的展示逻辑覆盖，改成在模态运行循环里
-        // 异步抢一次焦点。
-        DispatchQueue.main.async {
-            alert.window.makeFirstResponder(inputField)
+        let prompt = SixDigitPrompt(
+            title: Localization.string(zh: "输入家长提供的绑定码", en: "Enter the bind code from parent"),
+            message: Localization.string(
+                zh: "家长在家长中心点「绑定新设备」，就能看到这 6 位数字。",
+                en: "The parent chooses \"Bind a new device\" in the Parent Center to get these 6 digits."
+            ),
+            confirmTitle: Localization.string(zh: "绑定", en: "Bind"),
+            busyText: Localization.string(zh: "正在绑定…", en: "Binding…"),
+            icon: ShieldIcon.image(pointSize: 64)
+        ) { [client] code in
+            do {
+                if try await client.bindWithCode(code) { return nil }
+            } catch is URLError {
+                return Self.serverUnreachableProblem
+            } catch {
+                return .init(message: error.localizedDescription)
+            }
+            return .init(message: Localization.string(zh: "绑定码无效或已过期", en: "Invalid or expired bind code"))
         }
+        guard prompt.run() else { return }
 
-        if alert.runModal() == .alertFirstButtonReturn {
-            let code = inputField.stringValue.trimmingCharacters(in: .whitespaces)
-            guard code.count == 6, code.allSatisfy({ $0.isNumber }) else {
-                let errorAlert = NSAlert()
-                errorAlert.messageText = Localization.string(zh: "绑定码格式错误", en: "Invalid bind code format")
-                errorAlert.informativeText = Localization.string(zh: "请输入 6 位数字", en: "Please enter 6 digits")
-                errorAlert.runModal()
-                return
+        Task {
+            if await !client.refreshConfig().succeeded {
+                await client.register()
             }
-            
-            // 提前取消可能仍在运行的快轮询，避免 bindWithCode 刚在服务端落库后，
-            // 两条路径在 refreshConfig/sendHeartbeat 窗口期内并发触发两次绑定成功弹窗。
-            bindDetectionTask?.cancel()
-            bindDetectionTask = nil
-
-            Task {
-                do {
-                    let success = try await client.bindWithCode(code)
-                    if success {
-                        let refreshResult = await client.refreshConfig()
-                        if !refreshResult.succeeded {
-                            await client.register()
-                        }
-                        // 绑定成功：立即发送一次心跳，让后端即时感知设备上线
-                        await client.sendHeartbeat(event: .start)
-                        await MainActor.run {
-                            self.completeInteractiveBind()
-                        }
-                    } else {
-                        await MainActor.run {
-                            let errorAlert = NSAlert()
-                            errorAlert.messageText = Localization.string(zh: "绑定失败", en: "Bind Failed")
-                            errorAlert.informativeText = Localization.string(zh: "绑定码无效或已过期", en: "Invalid or expired bind code")
-                            errorAlert.runModal()
-                        }
-                    }
-                } catch {
-                    await MainActor.run {
-                        let errorAlert = NSAlert()
-                        errorAlert.messageText = Localization.string(zh: "绑定失败", en: "Bind Failed")
-                        errorAlert.informativeText = error.localizedDescription
-                        errorAlert.runModal()
-                    }
-                }
-            }
+            // 绑定成功：立即发送一次心跳，让后端即时感知设备上线
+            await client.sendHeartbeat(event: .start)
+            completeInteractiveBind()
         }
     }
 
@@ -3476,7 +3448,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     }
 
     /// 本机交互式绑定（本机展示绑定码被服务端确认、或本机输入家长绑定码）成功后的统一收尾。
-    private func completeInteractiveBind() {
+    ///
+    /// inBackground：由后台探测发现绑定成功，此刻家长多半正在浏览器里看着家长中心的成功页，
+    /// 没有非做不可的事就只发通知，不抢走焦点。
+    private func completeInteractiveBind(inBackground: Bool = false) {
         bindDetectionTask?.cancel()
         bindDetectionTask = nil
         enforceLaunchAtLoginOnBind()
@@ -3484,14 +3459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         scheduleTimers()
         rebuildMenu()
         updateStatusItemAppearance()
-        postLocalNotice(
-            title: Localization.string(zh: "绑定成功", en: "Binding successful"),
-            body: Localization.string(
-                zh: "本设备已与家长账户建立守护关系。",
-                en: "This Mac is now linked to the parent account."
-            )
-        )
-        let openedDashboard = showPostBindNextStep()
+        let openedDashboard = showPostBindNextStep(inBackground: inBackground)
         // 放在绑定后弹窗关闭之后再触发浏览器自动化预热，避免系统授权框与上面那张模态框叠在一起；
         // 若家长刚点了「打开家长中心」，稍等默认浏览器启动到位即可顺手把它一并问完。
         if openedDashboard {
@@ -3507,13 +3475,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let channels = client.config.notificationChannels
         let emailActive = !(channels.email ?? "").isEmpty && channels.emailEnabled != false
         let telegramActive = !(channels.telegramChatId ?? "").isEmpty && channels.telegramEnabled != false
-        return emailActive || telegramActive
+        let feishuActive = !(channels.feishuWebhookUrl ?? "").isEmpty && channels.feishuEnabled != false
+        let dingtalkActive = !(channels.dingtalkWebhookUrl ?? "").isEmpty && channels.dingtalkEnabled != false
+        return emailActive || telegramActive || feishuActive || dingtalkActive
     }
 
     /// 绑定成功后的最后一步引导：尚未配置任何通知渠道时把家长送到家长中心填邮箱；已配置则简短确认。
     /// 返回 true 表示打开了浏览器前往家长中心。
     @discardableResult
-    private func showPostBindNextStep() -> Bool {
+    private func showPostBindNextStep(inBackground: Bool) -> Bool {
+        if inBackground && hasActiveNotificationChannel {
+            postLocalNotice(
+                title: Localization.string(zh: "绑定成功", en: "Bind Successful"),
+                body: Localization.string(
+                    zh: "这台电脑不用再做别的了，BigDaddy 会在菜单栏里自己工作。",
+                    en: "Nothing else to do on this Mac. BigDaddy keeps working from the menu bar."
+                )
+            )
+            return false
+        }
         // 绑定成功多由后台快轮询触发，此时前台常为浏览器；不先激活会让弹窗藏在窗口后面并阻塞后续预热。
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -3521,8 +3501,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         if hasActiveNotificationChannel {
             alert.messageText = Localization.string(zh: "绑定成功", en: "Bind Successful")
             alert.informativeText = Localization.string(
-                zh: "本设备已与家长账号建立守护关系。",
-                en: "This Mac is now linked to your parent account."
+                zh: "这台电脑不用再做别的了，BigDaddy 会在菜单栏里自己工作。",
+                en: "Nothing else to do on this Mac. BigDaddy keeps working from the menu bar."
             )
             alert.addButton(withTitle: Localization.string(zh: "知道了", en: "Got it"))
             alert.runModal()
@@ -3563,32 +3543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             finishPlannedQuit()
             return
         }
-        guard let code = promptParentVerificationCode(
+        guard parentApproves(
             title: Localization.string(zh: "关闭 BigDaddy 守护程序", en: "Close BigDaddy Guard Process"),
-            message: Localization.string(
-                zh: "关掉守护程序需要家长同意。家长在下面这个网页上登录后，点「设置」→「生成临时验证码」，把拿到的 6 位数字念给你，填进下面的格子即可（5 分钟内有效）。",
-                en: "Closing the guard needs a parent's go-ahead. On the page below, the parent signs in, taps Settings → Generate temporary code, and reads you the 6 digits. Type them in below — they are good for 5 minutes."
-            ),
+            action: Localization.string(zh: "关掉守护程序", en: "Closing the guard"),
             confirmTitle: Localization.string(zh: "关闭守护程序", en: "Close Guard Process")
         ) else { return }
-
-        Task {
-            let success = await client.verifyExitPassword(code)
-            await MainActor.run {
-                if success {
-                    finishPlannedQuit()
-                } else {
-                    let errorAlert = NSAlert()
-                    errorAlert.messageText = Localization.string(zh: "认证失败", en: "Authentication Failed")
-                    errorAlert.informativeText = Localization.string(
-                        zh: "这 6 位数字不对，或者已经超过 5 分钟失效了。请家长在家长中心重新生成一个再试。",
-                        en: "Those 6 digits are wrong, or more than 5 minutes have passed. Ask the parent to generate a new code in the Parent Center and try again."
-                    )
-                    errorAlert.addButton(withTitle: "OK")
-                    errorAlert.runModal()
-                }
-            }
-        }
+        finishPlannedQuit()
     }
 
     /// 允许退出之后的收尾：交还连续性模式的 KeepAlive（否则 launchd 会把我们拉回来），
@@ -3650,168 +3610,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     /// 6 位数字输入 UI，家长在 Dashboard 生成的验证码同时能用于"退出"和"关闭自启动"
     /// 两个敏感动作。仅在已绑定设备走此路径（未绑定见 toggleLaunchAtLogin 注释）。
     private func disableLaunchAtLoginWithVerification() {
-        guard let code = promptParentVerificationCode(
+        guard parentApproves(
             title: Localization.string(zh: "关闭开机自动启动", en: "Turn Off Start at Login"),
-            message: Localization.string(
-                zh: "关掉开机自动运行需要家长同意。家长在下面这个网页上登录后，点「设置」→「生成临时验证码」，把拿到的 6 位数字念给你，填进下面的格子即可（5 分钟内有效）。",
-                en: "Turning off Start at Login needs a parent's go-ahead. On the page below, the parent signs in, taps Settings → Generate temporary code, and reads you the 6 digits. Type them in below — they are good for 5 minutes."
-            ),
+            action: Localization.string(zh: "关掉开机自动运行", en: "Turning off Start at Login"),
             confirmTitle: Localization.string(zh: "确认关闭", en: "Turn Off")
         ) else { return }
-
-        Task {
-            let success = await client.verifyExitPassword(code)
-            await MainActor.run {
-                if success {
-                    applyLaunchAtLogin(enabled: false, source: "local-verified")
-                } else {
-                    let errorAlert = NSAlert()
-                    errorAlert.messageText = Localization.string(zh: "认证失败", en: "Authentication Failed")
-                    errorAlert.informativeText = Localization.string(
-                        zh: "这 6 位数字不对，或者已经超过 5 分钟失效了。请家长在家长中心重新生成一个再试。",
-                        en: "Those 6 digits are wrong, or more than 5 minutes have passed. Ask the parent to generate a new code in the Parent Center and try again."
-                    )
-                    errorAlert.addButton(withTitle: "OK")
-                    errorAlert.runModal()
-                }
-            }
-        }
+        applyLaunchAtLogin(enabled: false, source: "local-verified")
     }
 
     /// 关闭连续性模式：菜单不能打开它（只由家长配置下发），关闭与开机自启一样走验证码。
     /// 本机覆盖会挡住家长配置，直到家长在家长中心把连续性关掉再打开。
     @objc private func disableContinuityWithVerification() {
         guard client.config.bound else {
-            ContinuityModePreference.isEnabled = false
-            ContinuityModePreference.overrideBaseline = client.config.continuityModeUpdatedAt
-            ContinuityModeController.sync(enabled: false)
-            AuditLog.record("CONTINUITY_MODE_TOGGLE state=DISABLED source=local-unbound")
-            rebuildMenu()
-            Task { await client.sendHeartbeat(event: .heartbeat) }
+            turnOffContinuity(source: "local-unbound")
             return
         }
-        guard let code = promptParentVerificationCode(
+        guard parentApproves(
             title: Localization.string(zh: "关闭崩溃后自动恢复", en: "Turn Off Relaunch After Crash"),
-            message: Localization.string(
-                zh: "关掉崩溃后自动恢复需要家长同意。家长在下面这个网页上登录后，点「设置」→「生成临时验证码」，把拿到的 6 位数字念给你，填进下面的格子即可（5 分钟内有效）。",
-                en: "Turning off relaunch after crash needs a parent's go-ahead. On the page below, the parent signs in, taps Settings → Generate temporary code, and reads you the 6 digits. Type them in below — they are good for 5 minutes."
-            ),
+            action: Localization.string(zh: "关掉崩溃后自动恢复", en: "Turning off relaunch after crash"),
             confirmTitle: Localization.string(zh: "确认关闭", en: "Turn Off")
         ) else { return }
-
-        Task {
-            let success = await client.verifyExitPassword(code)
-            await MainActor.run {
-                if success {
-                    ContinuityModePreference.isEnabled = false
-                    ContinuityModePreference.overrideBaseline = self.client.config.continuityModeUpdatedAt
-                    ContinuityModeController.sync(enabled: false)
-                    AuditLog.record("CONTINUITY_MODE_TOGGLE state=DISABLED source=local-verified")
-                    rebuildMenu()
-                    Task { await client.sendHeartbeat(event: .heartbeat) }
-                } else {
-                    let errorAlert = NSAlert()
-                    errorAlert.messageText = Localization.string(zh: "认证失败", en: "Authentication Failed")
-                    errorAlert.informativeText = Localization.string(
-                        zh: "这 6 位数字不对，或者已经超过 5 分钟失效了。请家长在家长中心重新生成一个再试。",
-                        en: "Those 6 digits are wrong, or more than 5 minutes have passed. Ask the parent to generate a new code in the Parent Center and try again."
-                    )
-                    errorAlert.addButton(withTitle: "OK")
-                    errorAlert.runModal()
-                }
-            }
-        }
+        turnOffContinuity(source: "local-verified")
     }
 
-    /// "安全退出"与"关闭开机自动启动"共用的 6 位临时验证码输入弹窗（含倒计时、
-    /// 自动跳格），返回用户输入的 6 位数字；用户点取消，或未输满 6 位时返回 nil
-    /// （未输满会先提示"请输入完整的 6 位临时验证码"）。调用方自行决定拿到码之后怎么
-    /// 校验、以及成功/失败分别做什么。
-    private func promptParentVerificationCode(title: String, message: String, confirmTitle: String) -> String? {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-
-        let accessory = self.createExitAccessoryView()
-        alert.accessoryView = accessory
-
-        alert.addButton(withTitle: confirmTitle)
-        alert.addButton(withTitle: Localization.string(zh: "取消", en: "Cancel"))
-
-        // 初始化倒计时
-        self.countdownSeconds = 300
-        self.updateExitCountdownLabelText()
-
-        // 启动倒计时 Timer。selector 形式 + .common 模式：由运行循环直接回调、
-        // 不依赖主队列排空，无论弹窗从哪种上下文调起都照常走秒（机制详见
-        // showDeviceBindCode 里的说明）。
-        self.countdownTimer?.invalidate()
-        let timer = Timer(
-            timeInterval: 1.0, target: self, selector: #selector(exitCountdownTick),
-            userInfo: nil, repeats: true
-        )
-        RunLoop.main.add(timer, forMode: .common)
-        self.countdownTimer = timer
-
-        // 打开弹窗即可直接输入，不用先点一下第一个格子才能开始打字。
-        // 之前用 alert.window.initialFirstResponder 设置，但 NSAlert 展示时会自己
-        // 决定初始 first responder（一般落在默认按钮上，便于回车直接触发），会覆盖
-        // 这个设置，实测不生效。改成在 runModal() 即将进入的模态运行循环里异步抢一次
-        // 焦点——主队列的 async 任务在 modal panel 模式下照常会被处理，这是让 NSAlert
-        // accessory view 里的控件拿到初始焦点的通用做法。
-        if let firstDigitField = self.exitDigitFields.first {
-            DispatchQueue.main.async {
-                alert.window.makeFirstResponder(firstDigitField)
-            }
-        }
-
-        // 运行 Alert Modal
-        let response = alert.runModal()
-
-        // Modal 结束，释放计时器
-        self.countdownTimer?.invalidate()
-        self.countdownTimer = nil
-
-        guard response == .alertFirstButtonReturn else { return nil }
-
-        let code = self.exitDigitFields.map { $0.stringValue }.joined()
-        if code.count < 6 {
-            let errorAlert = NSAlert()
-            errorAlert.messageText = Localization.string(zh: "验证失败", en: "Verification Failed")
-            errorAlert.informativeText = Localization.string(zh: "请输入完整的 6 位临时验证码。", en: "Please enter the complete 6-digit temporary verification code.")
-            errorAlert.addButton(withTitle: Localization.string(zh: "确认", en: "Confirm"))
-            errorAlert.runModal()
-            return nil
-        }
-        return code
+    private func turnOffContinuity(source: String) {
+        ContinuityModePreference.isEnabled = false
+        ContinuityModePreference.overrideBaseline = client.config.continuityModeUpdatedAt
+        ContinuityModeController.sync(enabled: false)
+        AuditLog.record("CONTINUITY_MODE_TOGGLE state=DISABLED source=\(source)")
+        rebuildMenu()
+        Task { await client.sendHeartbeat(event: .heartbeat) }
     }
 
-    private func createExitAccessoryView() -> NSView {
-        // NSAlert 按 accessoryView 的 frame 预留空间。之前直接返回一个零 frame、
-        // 纯 Auto Layout 的 NSStackView，弹窗按错误的高度排版，验证码输入框被
-        // 正文/按钮遮住一部分。与其他弹窗一致：外层用带明确 frame 的 NSView 撑开。
-        // 高度从 88 抬到 176：顶部多了"去哪儿拿这个码"的那一块（网址 + 两个按钮）。
-        // 这一块是反馈里"提示登陆家长控制端，不知道是网页还是另一个软件"的正面回答——
-        // 光把路径写进正文没用，得把网址摆出来、并且给一个能直接点开的按钮。
-        let parentView = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 200))
+    /// 需要家长同意的操作共用：输入家长中心生成的 6 位临时验证码，核对通过才返回 true。
+    private func parentApproves(title: String, action: String, confirmTitle: String) -> Bool {
+        SixDigitPrompt(
+            title: title,
+            message: Localization.string(
+                zh: "\(action)需要家长同意。家长打开下面的网页并登录，就会看到 6 位临时验证码，5 分钟内有效。",
+                en: "\(action) needs a parent's go-ahead. The parent opens the page below and signs in to see a 6-digit code, good for 5 minutes."
+            ),
+            confirmTitle: confirmTitle,
+            busyText: Localization.string(zh: "正在核对…", en: "Checking…"),
+            icon: ShieldIcon.image(pointSize: 64),
+            header: makeParentCodeHeader()
+        ) { [client] code in
+            switch await client.verifyExitPassword(code) {
+            case .approved:
+                return nil
+            case .rejected:
+                return .init(message: Localization.string(
+                    zh: "这 6 位数字不对或已经过期，请家长重新生成一个。",
+                    en: "Those 6 digits are wrong or have expired. Ask the parent for a new code."
+                ))
+            case .disconnected:
+                return .init(message: Localization.string(
+                    zh: "这台电脑和家长账号的连接失效了。请家长在家长中心点「修复电脑连接」后再试。",
+                    en: "This Mac lost its link to the parent account. Ask the parent to repair the connection in the Parent Center, then try again."
+                ), keepsDigits: true)
+            case .unreachable:
+                return Self.serverUnreachableProblem
+            }
+        }.run()
+    }
 
-        let container = NSStackView()
-        container.orientation = .vertical
-        container.spacing = 16
-        container.alignment = .centerX
-        container.wantsLayer = true
-        container.translatesAutoresizingMaskIntoConstraints = false
+    private static var serverUnreachableProblem: SixDigitPrompt.Problem {
+        .init(message: Localization.string(
+            zh: "没连上服务器。检查一下网络，再按一次就行。",
+            en: "Couldn't reach the server. Check the internet connection, then try again."
+        ), keepsDigits: true)
+    }
 
-        parentView.addSubview(container)
-
-        NSLayoutConstraint.activate([
-            container.topAnchor.constraint(equalTo: parentView.topAnchor),
-            container.bottomAnchor.constraint(equalTo: parentView.bottomAnchor),
-            container.leadingAnchor.constraint(equalTo: parentView.leadingAnchor),
-            container.trailingAnchor.constraint(equalTo: parentView.trailingAnchor)
-        ])
-
-
+    /// 验证码弹窗上半部分：绑定的是谁、去哪个网页拿码。
+    private func makeParentCodeHeader() -> NSView {
         // ── 「去哪儿拿这个码」──────────────────────────────────────────────
         // 网址用可选中的等宽大字明文摆出来（家长可能在另一个房间，得能念、能抄），
         // 旁边配「打开家长中心」和「复制网址」两个按钮。两个按钮都在 accessoryView 里，
@@ -3870,159 +3741,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         whereStack.addArrangedSubview(whereLabel)
         whereStack.addArrangedSubview(urlField)
         whereStack.addArrangedSubview(buttonRow)
-        container.addArrangedSubview(whereStack)
-
-        let separator = NSBox()
-        separator.boxType = .separator
-        separator.translatesAutoresizingMaskIntoConstraints = false
-        separator.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        container.addArrangedSubview(separator)
-
-        let digitsStack = NSStackView()
-        digitsStack.orientation = .horizontal
-        digitsStack.spacing = 8
-        digitsStack.alignment = .centerY
-
-        self.exitDigitFields.removeAll()
-        self.exitDigitPreviousValues = Array(repeating: "", count: 6)
-
-        for _ in 0..<6 {
-            let box = NSBox()
-            box.boxType = .custom
-            box.borderWidth = 1.0
-            box.borderColor = NSColor.separatorColor
-            box.cornerRadius = 6.0
-            box.fillColor = NSColor.controlBackgroundColor
-            box.wantsLayer = true
-            
-            box.translatesAutoresizingMaskIntoConstraints = false
-            box.widthAnchor.constraint(equalToConstant: 36).isActive = true
-            box.heightAnchor.constraint(equalToConstant: 44).isActive = true
-            
-            let field = NSTextField()
-            field.isEditable = true
-            field.isSelectable = true
-            field.isBordered = false
-            field.drawsBackground = false
-            field.alignment = .center
-            field.font = NSFont.boldSystemFont(ofSize: 22)
-            field.textColor = NSColor.labelColor
-            field.delegate = self
-
-            field.translatesAutoresizingMaskIntoConstraints = false
-            box.contentView?.addSubview(field)
-
-            // 之前用 centerX/centerY 定位：field 没有显式宽高，靠空字符串时几乎为零的
-            // intrinsic size 撑开，实际可点击/渲染区域只有框正中一小条，导致"点不中"
-            // 「输入的数字被遮挡」。改成四边撑满 contentView，整个方框都可点击，数字
-            // 也稳定居中显示，不再依赖会随内容变化的 intrinsic size。
-            if let contentView = box.contentView {
-                NSLayoutConstraint.activate([
-                    field.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-                    field.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-                    field.topAnchor.constraint(equalTo: contentView.topAnchor),
-                    field.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
-                ])
-            }
-
-            digitsStack.addArrangedSubview(box)
-            self.exitDigitFields.append(field)
-        }
-        
-        let countdownField = NSTextField()
-        countdownField.isEditable = false
-        countdownField.isSelectable = false
-        countdownField.isBordered = false
-        countdownField.drawsBackground = false
-        countdownField.alignment = .center
-        countdownField.font = NSFont.systemFont(ofSize: 12)
-        countdownField.textColor = NSColor.secondaryLabelColor
-        self.exitCountdownLabel = countdownField
-        
-        container.addArrangedSubview(digitsStack)
-        container.addArrangedSubview(countdownField)
-
-        return parentView
-    }
-
-    /// 退出弹窗的每秒 tick（selector 形式，modal 期间照常触发）
-    @objc private func exitCountdownTick() {
-        if countdownSeconds > 0 {
-            countdownSeconds -= 1
-            updateExitCountdownLabelText()
-        } else {
-            self.countdownTimer?.invalidate()
-            self.countdownTimer = nil
-            exitCountdownLabel?.stringValue = Localization.string(
-                zh: "临时验证码已超时失效，请关闭此窗口并重新获取",
-                en: "The temporary verification code expired. Please close this window and try again."
-            )
-            exitCountdownLabel?.textColor = NSColor.systemRed
-        }
-    }
-
-    private func updateExitCountdownLabelText() {
-        guard countdownSeconds > 0 else { return }
-        let minutes = countdownSeconds / 60
-        let seconds = countdownSeconds % 60
-        let timeString = String(format: "%02d:%02d", minutes, seconds)
-        exitCountdownLabel?.stringValue = Localization.string(
-            zh: "临时验证码将在 \(timeString) 后失效",
-            en: "The temporary verification code will expire in \(timeString)"
-        )
-    }
-
-    /// 只负责"往前打字"：合法数字就取用、跳到下一格；非数字字符一律当作无效按键
-    /// 拒绝掉、还原成这格之前的值，绝不在这里做任何跳格/清空判断。
-    ///
-    /// 之前的版本靠"过滤后文本是否为空"来判断要不要跳回上一格，但这个信号有歧义：
-    /// 本格已有数字（比如"3"）时，makeFirstResponder 会让整格文本被选中；这时哪怕
-    /// 只是输入一个非数字字符（比如字母），选中内容也会被替换掉，过滤后同样是空——
-    /// 于是被误判成"用户按了删除"，不但把这格清空，还连锁跳到上一格、重复消耗后续
-    /// 按键，实际表现就是"打几个非数字字符，前面输的数字全没了"。真正的删除已经
-    /// 完全交给下面的 doCommandBy: 处理（那里能拿到"这次按键就是退格"这个确切信号，
-    /// 不需要靠猜），这里就不用再兼顾删除语义。
-    func controlTextDidChange(_ obj: Notification) {
-        guard let textField = obj.object as? NSTextField,
-              let index = exitDigitFields.firstIndex(of: textField) else { return }
-
-        let digitsOnly = textField.stringValue.filter { $0.isNumber }
-        guard let lastDigit = digitsOnly.last else {
-            // 非数字字符：不是合法输入，也不可能是删除（删除已经在 doCommandBy: 里
-            // 整个接管，走不到这里）。原样恢复，等于无视这次无效按键，光标留在原格。
-            textField.stringValue = index < exitDigitPreviousValues.count ? exitDigitPreviousValues[index] : ""
-            return
-        }
-        let newValue = String(lastDigit)
-        textField.stringValue = newValue
-        if index < exitDigitPreviousValues.count { exitDigitPreviousValues[index] = newValue }
-        if index < 5 {
-            textField.window?.makeFirstResponder(exitDigitFields[index + 1])
-        }
-    }
-
-    /// 退格键的删除/跳格逻辑完全在这里处理，不依赖 controlTextDidChange 事后猜测：
-    /// 本格有数字就先清空本格（光标留在原地，标准验证码退格体验——不会一下跳穿
-    /// 好几格）；本格已空则跳到上一格并清空它，从而实现"一次退格删一位"的连续删除。
-    /// 返回 true 表示自己已处理，阻止 AppKit 再走一遍默认删除（避免重复触发
-    /// controlTextDidChange，也让"删除"和"打字"两条路径完全不交叉）。
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        guard commandSelector == #selector(NSResponder.deleteBackward(_:)),
-              let field = control as? NSTextField,
-              let index = exitDigitFields.firstIndex(of: field) else {
-            return false
-        }
-        if !field.stringValue.isEmpty {
-            field.stringValue = ""
-            if index < exitDigitPreviousValues.count { exitDigitPreviousValues[index] = "" }
-            return true
-        }
-        guard index > 0 else { return true }
-        let previous = exitDigitFields[index - 1]
-        previous.stringValue = ""
-        if index - 1 < exitDigitPreviousValues.count { exitDigitPreviousValues[index - 1] = "" }
-        field.window?.makeFirstResponder(previous)
-        return true
+        return whereStack
     }
 
     /// C 的裸 signal() 处理器里不允许做内存分配、发起网络请求或创建 Swift Task

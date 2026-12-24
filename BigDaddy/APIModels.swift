@@ -54,6 +54,17 @@ struct BigDaddyServerError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// 家长临时验证码的核对结果。只有 approved 放行；其余三种原因不同，要分别告诉使用者怎么办。
+enum ParentCodeCheck {
+    case approved
+    /// 数字不对或已过期
+    case rejected
+    /// 本机凭据失效，得先由家长修复连接
+    case disconnected
+    /// 没连上服务器
+    case unreachable
+}
+
 struct DeviceResponse: Codable {
     let deviceFingerprint: String
     let deviceName: String?

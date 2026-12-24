@@ -93,6 +93,10 @@ struct NotificationChannels: Codable, Equatable {
     var telegramBotToken: String?
     var telegramChatId: String?
     var telegramEnabled: Bool?
+    var feishuWebhookUrl: String?
+    var feishuEnabled: Bool?
+    var dingtalkWebhookUrl: String?
+    var dingtalkEnabled: Bool?
 }
 
 struct ClientConfig: Codable, Equatable {
@@ -2986,31 +2990,33 @@ final class BigDaddyClient: @unchecked Sendable {
         return response.data
     }
 
-    func verifyExitPassword(_ value: String) async -> Bool {
+    func verifyExitPassword(_ value: String) async -> ParentCodeCheck {
         // 未绑定设备没有家长账户可以生成临时验证码，允许直接退出。
         // 已绑定设备必须始终远程校验——不能因为本地状态判断就跳过，
         // 否则任意 6 位数字都能绕过退出确认（曾经的漏洞：旧代码在
         // config.exitPasswordHash == nil 时直接放行，而该字段现在恒为空）。
         guard config.bound else {
-            return true
+            return .approved
         }
         let body: [String: Any] = [
             "exitPassword": value
         ]
         do {
             let data = try await request(path: "/bigdaddy/client/verify-exit", method: "POST", body: body, signed: true)
-            if let response = try? JSONDecoder.bigDaddy.decode(ApiResponse<Bool>.self, from: data) {
-                return response.data
-            }
+            let approved = try JSONDecoder.bigDaddy.decode(ApiResponse<Bool>.self, from: data).data
+            return approved ? .approved : .rejected
         } catch let error as BigDaddyAPIError where error.isAuthFailure {
             // 密码校验本身仍然失败关闭（不能因为凭据失效就放行退出），但顺带标记失效，
             // 让后台轮询下一轮走 register() 发现"设备已解绑"，而不是让这个弹窗卡死用户。
             NSLog("BigDaddy: verifyExitPassword rejected (401): \(error.errorDescription ?? "")")
             markCredentialsInvalid()
+            return .disconnected
+        } catch let error as BigDaddyAPIError where error.statusCode == 400 {
+            return .rejected
         } catch {
             NSLog("BigDaddy: verifyExitPassword request failed: \(error.localizedDescription)")
+            return .unreachable
         }
-        return false
     }
 
     private func ack(commandId: String, status: String, message: String) async {
